@@ -1,0 +1,10 @@
+# Dependabot раз в месяц проверяет версии действий GitHub в .github/workflows
+# и предлагает обновление запросом на слияние (сборка и тесты проверят его сами).
+# Библиотеки Rust сюда не включены намеренно: версии windows и windows-sys
+# закреплены в Cargo.toml (более новые требуют ассемблер в системе).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
