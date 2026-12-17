@@ -2,6 +2,7 @@
 name = "hora"
 version = "0.8.0"
 edition = "2021"
+rust-version = "1.100"
 build = "build.rs"
 license = "MIT"
 repository = "https://github.com/dark-knight-soul/hora"
@@ -11,9 +12,10 @@ description = "Hora — лёгкая смена обоев, большие ча�
 name = "Hora"
 path = "src/main.rs"
 
-# 0.59 — с готовыми библиотеками импорта (более новые требуют ассемблер в системе)
+# Новым версиям под обычной целью …-gnu нужен сторонний ассемблер, поэтому собираем под
+# x86_64-pc-windows-gnullvm (см. .cargo/config.toml) — там хватает того, что ставит rustup.
 [dependencies.windows-sys]
-version = "0.59"
+version = "0.101"
 features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -42,12 +44,9 @@ features = [
 ]
 
 # Видеокарта (Direct3D 11, Direct2D, DirectComposition) и видео (Media Foundation) — для живых обоев.
-# 0.58 — последняя версия на готовых библиотеках импорта (0.6x требуют ассемблер в системе).
 [dependencies.windows]
-version = "0.58"
+version = "0.101"
 features = [
-    "implement",
-    "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_Graphics_Direct3D",
@@ -65,7 +64,16 @@ features = [
 
 # нужна макросу implement (свои COM-объекты, например уведомления видеопроигрывателя)
 [dependencies.windows-core]
-version = "0.58"
+version = "0.101"
+
+# числа для Direct2D: точки и матрица поворота (в новых версиях вынесены в отдельную библиотеку)
+[dependencies.windows-numerics]
+version = "0.101"
+
+# Правила clippy сверх обычных (в автосборке любое замечание — ошибка):
+# у каждого блока unsafe — комментарий «// SAFETY: …», почему это корректно.
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
 
 # Сборка «на минимум»: маленький exe, без лишнего кода паники
 [profile.release]

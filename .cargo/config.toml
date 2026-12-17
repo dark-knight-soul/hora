@@ -1,5 +1,17 @@
-# Всегда собирать встроенным в Rust комплектом MinGW (линкер и библиотеки из rustlib/self-contained).
-# Новые MinGW из системы (MSYS2, C:\mingw64 на серверах GitHub) уже содержат _load_config_used,
-# и он конфликтует с нашей структурой из build.rs.
-[target.x86_64-pc-windows-gnu]
-rustflags = ["-Clink-self-contained=yes"]
+# Сборка идёт под цель x86_64-pc-windows-gnullvm встроенным в Rust компоновщиком rust-lld
+# (компоновщик — программа, которая склеивает готовый exe). Причины:
+# - новые версии библиотек windows / windows-sys описывают функции Windows прямо в коде, и обычной
+#   цели …-gnu для этого нужен сторонний ассемблер; цели …-gnullvm хватает того, что ставит rustup;
+# - стартовые файлы и библиотеки берём из поставки Rust (self-contained), а не из системного MinGW:
+#   в новых MinGW (MSYS2, C:\mingw64 на серверах GitHub) уже есть _load_config_used, и он
+#   конфликтует с нашей структурой из build.rs.
+# Что поставить один раз:
+#   rustup target add x86_64-pc-windows-gnullvm
+#   rustup component add rust-mingw-x86_64-pc-windows-gnullvm
+# Готовый файл: target\x86_64-pc-windows-gnullvm\release\Hora.exe
+[build]
+target = "x86_64-pc-windows-gnullvm"
+
+[target.x86_64-pc-windows-gnullvm]
+linker = "rust-lld"
+rustflags = ["-Clinker-flavor=ld.lld", "-Clink-self-contained=yes"]

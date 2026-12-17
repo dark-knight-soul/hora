@@ -62,11 +62,17 @@ fn main() {
     }
     res.push((14, 1, group)); // RT_GROUP_ICON
     let ver = version4();
-    res.push((24, 1, MANIFEST.replace("{VER}", &format!("{}.{}.{}.0", ver[0], ver[1], ver[2])).into_bytes())); // RT_MANIFEST
+    res.push((
+        24,
+        1,
+        MANIFEST
+            .replace("{VER}", &format!("{}.{}.{}.0", ver[0], ver[1], ver[2]))
+            .into_bytes(),
+    )); // RT_MANIFEST
     res.push((16, 1, version_info(ver))); // RT_VERSION — «Свойства → Подробно» и имя в диспетчере задач
 
     let obj = coff_resources(&mut res);
-    let path = out.join("wallclock_res.o");
+    let path = out.join("hora_res.o");
     fs::write(&path, obj).unwrap();
     println!("cargo:rustc-link-arg-bins={}", path.display());
 
@@ -74,7 +80,7 @@ fn main() {
     fs::write(&lc, load_config_object()).unwrap();
     println!("cargo:rustc-link-arg-bins={}", lc.display());
     // на структуру никто не ссылается — без этого её выбросит очистка неиспользуемых секций
-    println!("cargo:rustc-link-arg-bins=-Wl,--undefined=_load_config_used");
+    println!("cargo:rustc-link-arg-bins=--undefined=_load_config_used");
 }
 
 /// Защита от подмены DLL. Системные библиотеки, которые программа подключает при запуске
@@ -86,7 +92,8 @@ fn main() {
 fn load_config_object() -> Vec<u8> {
     const SIZE: usize = 0x94;
     // перед структурой — метка: по ней tools/pe-harden.ps1 найдёт структуру в готовом exe
-    // (GNU ld для x64 сам каталог LOAD_CONFIG не заполняет, поэтому его вписывает скрипт после сборки)
+    // (нынешний компоновщик rust-lld заполняет каталог LOAD_CONFIG сам; скрипт остаётся проверкой:
+    // он падает, если структуры в exe нет, и вписал бы каталог для компоновщика, который этого не делает)
     let mut data = b"HORA_LOADCFG_v1\0".to_vec();
     let start = data.len();
     data.resize(start + SIZE, 0);
@@ -134,7 +141,7 @@ fn push32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
 fn align8(v: &mut Vec<u8>) {
-    while v.len() % 8 != 0 {
+    while !v.len().is_multiple_of(8) {
         v.push(0);
     }
 }
@@ -213,7 +220,7 @@ fn version_info(v: [u16; 3]) -> Vec<u8> {
     ver_node("VS_VERSION_INFO", &fixed, fixed.len() as u16, false, &[sfi, vfi])
 }
 
-fn coff_resources(res: &mut Vec<(u16, u16, Vec<u8>)>) -> Vec<u8> {
+fn coff_resources(res: &mut [(u16, u16, Vec<u8>)]) -> Vec<u8> {
     res.sort_by_key(|r| (r.0, r.1));
     let mut types: Vec<u16> = res.iter().map(|r| r.0).collect();
     types.dedup();
@@ -265,10 +272,10 @@ fn coff_resources(res: &mut Vec<(u16, u16, Vec<u8>)>) -> Vec<u8> {
             push32(&mut s, 0x8000_0000 | lang_dir[i] as u32);
         }
     }
-    for i in 0..res.len() {
+    for entry in data_entry.iter().take(res.len()) {
         dir_header(&mut s, 1);
         push32(&mut s, 1033);
-        push32(&mut s, data_entry[i] as u32);
+        push32(&mut s, *entry as u32);
     }
     let mut relocs = Vec::new();
     for (i, r) in res.iter().enumerate() {
@@ -329,8 +336,14 @@ fn icon_dib(s: u32) -> Vec<u8> {
     let u = n / 120.0; // рисунок задан в сетке 120×120
     let ss = if s <= 32 { 6 } else { 4 }; // суперсэмплинг для сглаживания (маленьким — погуще)
     let mut px = vec![[0f32; 4]; (s * s) as usize]; // премультиплицированные RGBA
-    // на маленьких размерах линии и солнце толще, иначе в трее они растворяются
-    let stroke = (10.0 * u).max(if s <= 20 { 2.1 } else if s <= 32 { 2.6 } else { 0.0 });
+                                                    // на маленьких размерах линии и солнце толще, иначе в трее они растворяются
+    let stroke = (10.0 * u).max(if s <= 20 {
+        2.1
+    } else if s <= 32 {
+        2.6
+    } else {
+        0.0
+    });
     let sun_r = (8.0 * u).max(if s <= 32 { 2.0 } else { 0.0 });
     let radius = 28.0 * u;
     let peaks = [(28.0, 94.0), (47.0, 34.0), (60.0, 68.0), (73.0, 34.0), (92.0, 94.0)];
@@ -353,7 +366,9 @@ fn icon_dib(s: u32) -> Vec<u8> {
                         continue;
                     }
                     let mut col = CREAM;
-                    let on_line = pts.windows(2).any(|w| seg_dist(fx, fy, w[0].0, w[0].1, w[1].0, w[1].1) <= stroke / 2.0);
+                    let on_line = pts
+                        .windows(2)
+                        .any(|w| seg_dist(fx, fy, w[0].0, w[0].1, w[1].0, w[1].1) <= stroke / 2.0);
                     if on_line {
                         col = INK;
                     }
@@ -370,7 +385,7 @@ fn icon_dib(s: u32) -> Vec<u8> {
             px[(y * s + x) as usize] = [acc[0] / k, acc[1] / k, acc[2] / k, acc[3] / k];
         }
     }
-    let mask_row = ((s + 31) / 32 * 4) as usize;
+    let mask_row = (s.div_ceil(32) * 4) as usize;
     let mut v = Vec::new();
     push32(&mut v, 40);
     push32(&mut v, s);
@@ -387,14 +402,20 @@ fn icon_dib(s: u32) -> Vec<u8> {
         for x in 0..s {
             let p = px[(y * s + x) as usize];
             let a = p[3];
-            let un = |ch: f32| if a > 0.0 { (ch / a * 255.0).round().clamp(0.0, 255.0) as u8 } else { 0 };
+            let un = |ch: f32| {
+                if a > 0.0 {
+                    (ch / a * 255.0).round().clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                }
+            };
             v.push(un(p[2]));
             v.push(un(p[1]));
             v.push(un(p[0]));
             v.push((a * 255.0).round() as u8);
         }
     }
-    v.extend(std::iter::repeat(0u8).take(mask_row * s as usize));
+    v.extend(std::iter::repeat_n(0u8, mask_row * s as usize));
     v
 }
 

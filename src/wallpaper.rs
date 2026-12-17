@@ -1,66 +1,137 @@
 // Смена обоев: выбор картинки (Wallhaven / своя папка / кэш), скачивание и установка.
 // Всё это выполняется в отдельном коротком потоке, чтобы не тормозить часы и меню.
-use crate::i18n::tr;
-use crate::config::Config;
-use crate::util::{is_image, wide_os, Rng};
+use crate::config::{Config, Sorting, Source, WallFit, WallMode};
 use crate::http;
+use crate::i18n::tr;
+use crate::util::{is_image, text_from_bytes, url_encode, wide_os, Rng};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::S_OK;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED,
+};
+// у системного класса то же имя, что у нашей обёртки ниже, — берём его под другим именем
+use windows::Win32::UI::Shell::{DesktopWallpaper as CLSID_DESKTOP_WALLPAPER, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION};
+use windows_sys::Win32::Foundation::RECT;
 
-/// Категории обоев: (id для config.ini, название в меню, запрос Wallhaven, категории general/anime/people)
-/// Номера пунктов меню: M_TOPIC + индекс (до 40 штук) и M_SCHED + время суток·50 + индекс (до 49).
-pub const TOPICS: [(&str, &str, &str, &str); 34] = [
-    ("nature", "Природа", "nature", "100"),
-    ("mountains", "Горы", "mountains", "100"),
-    ("sea", "Море и пляжи", "sea", "100"),
-    ("forest", "Лес", "forest", "100"),
-    ("sunset", "Закаты", "sunset", "100"),
-    ("winter", "Зима", "winter", "100"),
-    ("space", "Космос", "space", "100"),
-    ("city", "Город", "city", "100"),
-    ("architecture", "Архитектура", "architecture", "100"),
-    ("abstract", "Абстракция", "abstract", "100"),
-    ("minimalism", "Минимализм", "minimalism", "100"),
-    ("dark", "Тёмные", "dark", "100"),
-    ("animals", "Животные", "animals", "100"),
-    ("cars", "Машины", "car", "100"),
-    ("fantasy", "Фэнтези", "fantasy art", "100"),
-    ("digital", "Цифровое искусство", "digital art", "100"),
-    ("games", "Игры", "video games", "100"),
-    ("anime", "Аниме", "", "010"),
-    ("ascii", "ASCII-арт", "ascii", "100"),
-    ("pixel", "Пиксель-арт", "pixel art", "100"),
-    ("cyberpunk", "Киберпанк", "cyberpunk", "100"),
-    ("synthwave", "Ретро и синтвейв", "synthwave", "100"),
-    ("lowpoly", "Low poly", "low poly", "100"),
-    ("flowers", "Цветы", "flowers", "100"),
-    ("lake", "Озёра и реки", "lake", "100"),
-    ("waterfall", "Водопады", "waterfall", "100"),
-    ("desert", "Пустыня", "desert", "100"),
-    ("autumn", "Осень", "autumn", "100"),
-    ("aurora", "Северное сияние", "aurora", "100"),
-    ("clouds", "Небо и облака", "clouds", "100"),
-    ("planets", "Планеты", "planet", "100"),
-    ("japan", "Япония", "Japan", "100"),
-    ("cats", "Кошки", "cats", "100"),
-    ("macro", "Макро", "macro", "100"),
+mod busy;
+pub use busy::{tick_ms, BusySince, Claimed};
+
+/// Категория обоев.
+#[derive(Debug, PartialEq)]
+pub struct Topic {
+    id: &'static str,
+    title: &'static str,
+    query: &'static str,
+    categories: &'static str,
+}
+
+impl Topic {
+    /// По порядку: имя для config.ini, название в меню, слова для поиска на Wallhaven и его разделы
+    /// general/anime/people. Нужна только таблице TOPICS — чтобы её строки оставались короткими.
+    const fn new(id: &'static str, title: &'static str, query: &'static str, categories: &'static str) -> Topic {
+        Topic {
+            id,
+            title,
+            query,
+            categories,
+        }
+    }
+
+    /// Имя для config.ini и cache\topics.txt.
+    pub const fn id(&self) -> &'static str {
+        self.id
+    }
+
+    /// Название в меню (по-русски; перевод — через i18n::tr).
+    pub const fn title(&self) -> &'static str {
+        self.title
+    }
+
+    /// Слова для поиска на Wallhaven (пусто — искать только по разделу).
+    pub const fn query(&self) -> &'static str {
+        self.query
+    }
+
+    /// Разделы Wallhaven general/anime/people, например «100».
+    pub const fn categories(&self) -> &'static str {
+        self.categories
+    }
+}
+
+/// Категории обоев.
+/// Команды меню для них — menu::Command::Topic (индекс в списке) и Command::Sched (время суток и индекс, до 49 категорий).
+pub const TOPICS: [Topic; 34] = [
+    Topic::new("nature", "Природа", "nature", "100"),
+    Topic::new("mountains", "Горы", "mountains", "100"),
+    Topic::new("sea", "Море и пляжи", "sea", "100"),
+    Topic::new("forest", "Лес", "forest", "100"),
+    Topic::new("sunset", "Закаты", "sunset", "100"),
+    Topic::new("winter", "Зима", "winter", "100"),
+    Topic::new("space", "Космос", "space", "100"),
+    Topic::new("city", "Город", "city", "100"),
+    Topic::new("architecture", "Архитектура", "architecture", "100"),
+    Topic::new("abstract", "Абстракция", "abstract", "100"),
+    Topic::new("minimalism", "Минимализм", "minimalism", "100"),
+    Topic::new("dark", "Тёмные", "dark", "100"),
+    Topic::new("animals", "Животные", "animals", "100"),
+    Topic::new("cars", "Машины", "car", "100"),
+    Topic::new("fantasy", "Фэнтези", "fantasy art", "100"),
+    Topic::new("digital", "Цифровое искусство", "digital art", "100"),
+    Topic::new("games", "Игры", "video games", "100"),
+    Topic::new("anime", "Аниме", "", "010"),
+    Topic::new("ascii", "ASCII-арт", "ascii", "100"),
+    Topic::new("pixel", "Пиксель-арт", "pixel art", "100"),
+    Topic::new("cyberpunk", "Киберпанк", "cyberpunk", "100"),
+    Topic::new("synthwave", "Ретро и синтвейв", "synthwave", "100"),
+    Topic::new("lowpoly", "Low poly", "low poly", "100"),
+    Topic::new("flowers", "Цветы", "flowers", "100"),
+    Topic::new("lake", "Озёра и реки", "lake", "100"),
+    Topic::new("waterfall", "Водопады", "waterfall", "100"),
+    Topic::new("desert", "Пустыня", "desert", "100"),
+    Topic::new("autumn", "Осень", "autumn", "100"),
+    Topic::new("aurora", "Северное сияние", "aurora", "100"),
+    Topic::new("clouds", "Небо и облака", "clouds", "100"),
+    Topic::new("planets", "Планеты", "planet", "100"),
+    Topic::new("japan", "Япония", "Japan", "100"),
+    Topic::new("cats", "Кошки", "cats", "100"),
+    Topic::new("macro", "Макро", "macro", "100"),
 ];
 
 /// «Фото»-категории: на Wallhaven поиск по слову («mountains») в общем разделе находит и игровой,
 /// и нарисованный арт (Firewatch, пиксель-арт). Для них тег обязателен («+»), а игры и цифровой
 /// арт исключены (проверено на живых запросах: остаются фотографии).
 const PHOTO_TOPICS: [&str; 20] = [
-    "nature", "mountains", "sea", "forest", "sunset", "winter", "city", "architecture", "animals", "cars",
-    "flowers", "lake", "waterfall", "desert", "autumn", "aurora", "clouds", "japan", "cats", "macro",
+    "nature",
+    "mountains",
+    "sea",
+    "forest",
+    "sunset",
+    "winter",
+    "city",
+    "architecture",
+    "animals",
+    "cars",
+    "flowers",
+    "lake",
+    "waterfall",
+    "desert",
+    "autumn",
+    "aurora",
+    "clouds",
+    "japan",
+    "cats",
+    "macro",
 ];
 const NOT_ART: &str = r#" -"video games" -"video game art" -"pixel art" -"digital art""#;
 
 /// Запрос Wallhaven для категории.
-pub fn topic_query(t: &(&str, &str, &str, &str)) -> String {
-    if PHOTO_TOPICS.contains(&t.0) {
-        format!("+{}{}", t.2, NOT_ART)
+pub fn topic_query(t: &Topic) -> String {
+    if PHOTO_TOPICS.contains(&t.id()) {
+        format!("+{}{}", t.query(), NOT_ART)
     } else {
-        t.2.to_string()
+        t.query().to_string()
     }
 }
 
@@ -70,25 +141,78 @@ fn topics_file(cache: &Path) -> PathBuf {
     cache.join("topics.txt")
 }
 
-fn read_topics(cache: &Path) -> Vec<(String, String)> {
-    std::fs::read_to_string(topics_file(cache))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.split_once('\t').map(|(a, b)| (a.to_lowercase(), b.to_string())))
+/// Запись из topics.txt: файл картинки в кэше и её категория.
+#[derive(Debug, PartialEq)]
+struct TopicTag {
+    file: String,  // имя файла строчными
+    topic: String, // id категории (пусто — картинка найдена по своему запросу)
+}
+
+/// Разбор topics.txt. Строки без табуляции (обрубок после сбоя, чужой текст) пропускаются.
+fn parse_topics(text: &str) -> Vec<TopicTag> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(file, topic)| TopicTag {
+            file: file.to_lowercase(),
+            topic: topic.to_string(),
+        })
         .collect()
 }
 
+fn read_topics(cache: &Path) -> Vec<TopicTag> {
+    parse_topics(&std::fs::read_to_string(topics_file(cache)).unwrap_or_default())
+}
+
+/// Запомнить категорию скачанной картинки: дописать строку в конец topics.txt.
+/// Если прошлая запись оборвалась на полуслове (сбой питания) и файл кончается не переводом строки,
+/// сначала закрываем обрубок — иначе новая запись приклеилась бы к нему и тоже пропала.
 fn remember_topic(cache: &Path, name: &str, topic: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(topics_file(cache)) {
-        let _ = writeln!(f, "{}\t{}", name.to_lowercase(), topic);
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let path = topics_file(cache);
+    let res = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| {
+            let mut last = *b"\n";
+            if f.seek(SeekFrom::End(0))? > 0 {
+                f.seek(SeekFrom::End(-1))?;
+                f.read_exact(&mut last)?;
+            }
+            let gap = if last[0] == b'\n' { "" } else { "\n" };
+            // одной записью — строка целиком (в режиме дописывания она всегда ложится в конец файла)
+            f.write_all(format!("{gap}{}\t{}\n", name.to_lowercase(), topic).as_bytes())
+        });
+    if let Err(e) = res {
+        crate::util::log(&format!("не удалось записать категорию картинки в {}: {e}", path.display()));
     }
 }
 
+/// Записать файл целиком так, чтобы сбой посреди записи не оставил обрубок: пишем во временный файл
+/// рядом и только потом переименовываем (тот же приём, что у config.ini). Пока переименования не было,
+/// прежний файл цел. Временное имя — полное имя + «.tmp», чтобы у соседних файлов оно не совпало.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_via_tmp(path, data, |tmp, dst| std::fs::rename(tmp, dst))
+}
+
+/// Сама запись через временный файл; `commit` — последний шаг (переименование). Он вынесен параметром,
+/// чтобы тест мог «оборвать» запись прямо перед ним и убедиться, что прежний файл не пострадал.
+fn write_via_tmp(path: &Path, data: &[u8], commit: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".tmp");
+    let tmp = PathBuf::from(name);
+    let res = std::fs::write(&tmp, data).and_then(|()| commit(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp); // не получилось — мусор за собой не оставляем
+    }
+    res
+}
+
 /// Список выбранных категорий из строки настроек.
-pub fn selected_topics(topics: &str) -> Vec<&'static (&'static str, &'static str, &'static str, &'static str)> {
+pub fn selected_topics(topics: &str) -> Vec<&'static Topic> {
     let ids: Vec<&str> = topics.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    TOPICS.iter().filter(|t| ids.contains(&t.0)).collect()
+    TOPICS.iter().filter(|t| ids.contains(&t.id())).collect()
 }
 
 pub struct Dirs {
@@ -122,13 +246,8 @@ pub fn load_blacklist(path: &Path) -> std::io::Result<Vec<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    // Блокнот при «Юникоде» сохраняет в UTF-16
-    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
-        let w: Vec<u16> = bytes[2..].chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-        String::from_utf16_lossy(&w)
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
+    // Блокнот при «Юникоде» сохраняет в UTF-16 — общий разбор понимает обе кодировки
+    let text = text_from_bytes(&bytes);
     Ok(text
         .lines()
         .map(|l| l.trim().trim_start_matches('\u{feff}').to_lowercase())
@@ -138,7 +257,7 @@ pub fn load_blacklist(path: &Path) -> std::io::Result<Vec<String>> {
 
 /// Сохранить чёрный список (через временный файл — сбой не оставит пустой список).
 pub fn save_blacklist(path: &Path, list: &[String]) -> std::io::Result<()> {
-    let mut s = String::from("; Чёрный список WallClock: эти обои больше не показываются.\r\n; По имени файла без расширения на строку. Удалите строку — картинка снова сможет попасться.\r\n");
+    let mut s = String::from("; Чёрный список Hora: эти обои больше не показываются.\r\n; По имени файла без расширения на строку. Удалите строку — картинка снова сможет попасться.\r\n");
     for k in list {
         // в имени не должно быть переводов строки и прочих управляющих символов
         let k: String = k.chars().filter(|c| !c.is_control()).collect();
@@ -147,9 +266,25 @@ pub fn save_blacklist(path: &Path, list: &[String]) -> std::io::Result<()> {
             s += "\r\n";
         }
     }
-    let tmp = path.with_extension("txt.tmp");
-    std::fs::write(&tmp, s)?;
-    std::fs::rename(&tmp, path)
+    write_atomic(path, s.as_bytes())
+}
+
+/// Подключённый монитор, как его знает Windows.
+pub struct DesktopMonitor {
+    /// Идентификатор монитора для Windows (с нулём на конце).
+    pub id: Vec<u16>,
+    /// Прямоугольник монитора на рабочем столе.
+    pub rect: RECT,
+}
+
+/// Что стоит на одном мониторе — по данным самой Windows.
+pub struct MonitorWall {
+    /// Идентификатор монитора для Windows (с нулём на конце).
+    pub id: Vec<u16>,
+    /// Прямоугольник монитора на рабочем столе.
+    pub rect: RECT,
+    /// Файл обоев (None — Windows его не назвала).
+    pub file: Option<PathBuf>,
 }
 
 pub struct Outcome {
@@ -158,38 +293,85 @@ pub struct Outcome {
     pub partial: bool, // меняли обои только на одном мониторе — остальные остались прежними
     /// Что после смены стоит на каждом мониторе (по данным Windows) — главному потоку не нужно
     /// самому обращаться к Explorer по COM (если Explorer завис, завис бы и он).
-    pub walls: Vec<(Vec<u16>, windows_sys::Win32::Foundation::RECT, Option<PathBuf>)>,
+    pub walls: Vec<MonitorWall>,
+}
+
+impl Outcome {
+    /// Смена не состоялась: ни одной картинки не поставлено, есть только причина.
+    fn failed(error: String) -> Self {
+        Outcome {
+            paths: Vec::new(),
+            error: Some(error),
+            partial: false,
+            walls: Vec::new(),
+        }
+    }
+}
+
+/// Идёт работа с обоями рабочего стола (смена или повторная установка) — вторая в это время не начинается.
+/// Отметка со сроком давности: поток, зависший на вызове к Explorer, не запрещает смену обоев навсегда.
+static CHANGING: BusySince = BusySince::new();
+
+/// Через сколько работу с обоями считаем зависшей. Обычная смена — секунды; с медленной сетью
+/// и несколькими мониторами — минуты (на одну картинку даётся до трёх минут).
+pub const CHANGE_STALE_MS: u64 = 10 * 60 * 1000;
+// Проверка при сборке: срок давности заведомо больше самой долгой честной смены обоев.
+const _: () = assert!(CHANGE_STALE_MS >= 5 * 60 * 1000);
+
+/// Сторож отметки CHANGING: снимает её, когда работа закончилась (в том числе при панике).
+struct ChangeGuard(u64);
+
+impl ChangeGuard {
+    /// Занять право менять обои. `wait_ms` — сколько подождать, если оно занято (повторная установка
+    /// обоев длится доли секунды — её стоит переждать). None — занято, и ждать дальше незачем.
+    fn take(wait_ms: u64) -> Option<Self> {
+        let mut waited = 0;
+        loop {
+            if let Some(c) = CHANGING.claim(tick_ms(), CHANGE_STALE_MS) {
+                if let Some(ms) = c.stuck_ms {
+                    crate::util::log(&format!(
+                        "прошлая работа с обоями не закончилась за {} с — считаю её зависшей и начинаю новую",
+                        ms / 1000
+                    ));
+                }
+                return Some(ChangeGuard(c.token));
+            }
+            if waited >= wait_ms {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            waited += 100;
+        }
+    }
+}
+
+impl Drop for ChangeGuard {
+    fn drop(&mut self) {
+        CHANGING.release(self.0);
+    }
 }
 
 /// Поставить заново те же обои на каждый монитор: Explorer перерисует рабочий стол.
 /// Нужно, когда обои сменились, пока стол был закрыт развёрнутыми окнами, — после сворачивания
 /// окон Windows иногда показывает прежнюю картинку.
 pub fn reapply() {
-    // смена обоев в другом потоке ещё идёт — не трогаем (иначе можно вернуть прежнюю картинку)
-    if CHANGING.load(std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
+    // смена обоев в другом потоке ещё идёт — не трогаем (иначе можно вернуть прежнюю картинку).
+    // Отметку занимаем и сами: пока мы читаем и ставим картинки, смена обоев не начнётся
+    // (раньше флаг только читали — смена могла начаться сразу после проверки).
+    let Some(_busy) = ChangeGuard::take(0) else { return };
     let _com = ComGuard::new();
     let Some(d) = DesktopWallpaper::new() else { return };
-    for (id, _) in d.monitors() {
-        if let Some(p) = d.wallpaper_of(&id).filter(|p| p.is_file()) {
-            d.set_wallpaper(Some(&id), &p);
+    for m in d.monitors() {
+        if let Some(p) = d.wallpaper_of(&m.id).filter(|p| p.is_file()) {
+            d.set_wallpaper(Some(&m.id), &p);
         }
     }
 }
 
-/// Что сейчас стоит на каждом мониторе — по данным самой Windows:
-/// (идентификатор монитора, прямоугольник, файл обоев).
-pub fn on_monitors() -> Vec<(Vec<u16>, windows_sys::Win32::Foundation::RECT, Option<PathBuf>)> {
+/// Что сейчас стоит на каждом мониторе — по данным самой Windows.
+pub fn on_monitors() -> Vec<MonitorWall> {
     let _com = ComGuard::new();
-    let Some(d) = DesktopWallpaper::new() else { return Vec::new() };
-    d.monitors()
-        .into_iter()
-        .map(|(id, r)| {
-            let p = d.wallpaper_of(&id);
-            (id, r, p)
-        })
-        .collect()
+    DesktopWallpaper::new().map(|d| d.walls()).unwrap_or_default()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -200,58 +382,88 @@ enum Src {
     Favorites,
 }
 
+/// Куда ставить одну картинку.
+#[derive(Debug, PartialEq)]
+struct Target {
+    /// Монитор (идентификатор для Windows) или None — на все сразу.
+    monitor: Option<Vec<u16>>,
+    /// Размер экрана, под который подбираем картинку.
+    screen: (i32, i32),
+}
+
+/// Что делать при смене обоев — решается по режиму и списку мониторов, без обращений к Windows.
+struct Plan {
+    targets: Vec<Target>,
+    span: bool,    // единые обои: одна картинка на весь рабочий стол (все мониторы вместе)
+    partial: bool, // меняем только на одном мониторе, остальные остаются прежними
+}
+
+/// Раскладывает смену обоев по мониторам. `primary` — размер главного экрана (для режима «одинаковые»),
+/// `only` — монитор, на котором просили сменить обои (работает только в режиме «разные обои»).
+fn plan_targets(wall_mode: WallMode, mons: &[DesktopMonitor], primary: (i32, i32), only: Option<&[u16]>) -> Plan {
+    let span = wall_mode == WallMode::Span && mons.len() > 1;
+    let per_monitor = wall_mode == WallMode::PerMonitor && mons.len() > 1;
+    // монитор, для которого просили смену, мог пропасть (отключили, вошли по RDP) — тогда меняем все
+    let only = only.filter(|o| mons.iter().any(|m| m.id.as_slice() == *o));
+    let partial = per_monitor && only.is_some();
+    let targets: Vec<Target> = if per_monitor {
+        mons.iter()
+            .filter(|m| only.map(|o| m.id.as_slice() == o).unwrap_or(true))
+            .map(|m| Target {
+                monitor: Some(m.id.clone()),
+                screen: (m.rect.right - m.rect.left, m.rect.bottom - m.rect.top),
+            })
+            .collect()
+    } else if span {
+        // общий прямоугольник всех мониторов
+        let (l, t, r, b) = mons.iter().map(|m| m.rect).fold((i32::MAX, i32::MAX, i32::MIN, i32::MIN), |a, m| {
+            (a.0.min(m.left), a.1.min(m.top), a.2.max(m.right), a.3.max(m.bottom))
+        });
+        vec![Target {
+            monitor: None,
+            screen: (r - l, b - t),
+        }]
+    } else {
+        vec![Target {
+            monitor: None,
+            screen: primary,
+        }]
+    };
+    Plan { targets, span, partial }
+}
+
 /// Главная функция потока: подобрать картинки и поставить их на рабочий стол
 /// (одну на все мониторы или, в режиме «разные обои», свою на каждый).
-/// Идёт смена обоев (поток wallpaper::change) — reapply в это время ничего не делает.
-static CHANGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// only — сменить обои только на этом мониторе (идентификатор из on_monitors), остальные не трогать.
 pub fn change(cfg: &Config, dirs: &Dirs, current: &[PathBuf], primary: (i32, i32), only: Option<&[u16]>) -> Outcome {
+    // Двум сменам сразу идти нельзя: они ставили бы картинки вперемешку. Повторную установку обоев
+    // (reapply) пережидаем — она короткая; а если идёт другая смена — отказываемся.
+    let Some(_busy) = ChangeGuard::take(5_000) else {
+        return Outcome::failed(tr("смена обоев уже идёт").into());
+    };
     let _com = ComGuard::new();
-    CHANGING.store(true, std::sync::atomic::Ordering::SeqCst);
-    struct Done;
-    impl Drop for Done {
-        fn drop(&mut self) {
-            CHANGING.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    let _done = Done;
     let mut rng = Rng::new();
     let dw = DesktopWallpaper::new();
     let mons = dw.as_ref().map(|d| d.monitors()).unwrap_or_default();
-    // единые обои: одна картинка на весь рабочий стол (все мониторы вместе)
-    let span = cfg.wall_mode == "span" && mons.len() > 1;
-    // цели: (монитор или все, размер экрана для подбора картинки)
-    let per_monitor = cfg.wall_mode == "per_monitor" && mons.len() > 1;
-    // монитор, для которого просили смену, мог пропасть (отключили, вошли по RDP) — тогда меняем все
-    let only = only.filter(|o| mons.iter().any(|(id, _)| id.as_slice() == *o));
-    let partial = per_monitor && only.is_some();
-    let targets: Vec<(Option<Vec<u16>>, (i32, i32))> = if per_monitor {
-        mons.iter()
-            .filter(|(id, _)| only.map(|o| id.as_slice() == o).unwrap_or(true))
-            .map(|(id, r)| (Some(id.clone()), (r.right - r.left, r.bottom - r.top)))
-            .collect()
-    } else if span {
-        let (l, t, r, b) = mons.iter().fold((i32::MAX, i32::MAX, i32::MIN, i32::MIN), |a, (_, m)| (a.0.min(m.left), a.1.min(m.top), a.2.max(m.right), a.3.max(m.bottom)));
-        vec![(None, (r - l, b - t))]
-    } else {
-        vec![(None, primary)]
-    };
+    let Plan { targets, span, partial } = plan_targets(cfg.wall_mode, &mons, primary, only);
     if let Some(d) = &dw {
         // для единых обоев Windows растягивает картинку на все экраны сразу (режим «расширение»)
-        d.set_position(if span { 5 } else { fit_code(&cfg.fit) });
+        d.set_position(if span { 5 } else { fit_code(cfg.fit) });
     }
     let mut got: Vec<PathBuf> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
-    for (id, screen) in targets {
+    // один «сеанс» Wallhaven на всю смену: сбой сети на первом мониторе — для остальных в сеть уже не идём
+    let mut net = RealNet;
+    let mut api = Api::new(&mut net, &WALLHAVEN_COOLDOWN);
+    for Target { monitor, screen } in targets {
         // не повторяем ни текущие, ни только что выбранные для соседнего монитора
         let mut exclude: Vec<PathBuf> = current.to_vec();
         exclude.extend(got.iter().cloned());
-        match pick_one(cfg, dirs, &exclude, screen, span, &mut rng) {
+        match pick_one(cfg, dirs, &exclude, screen, span, &mut rng, &mut api) {
             Ok(p) => {
                 let ok = match &dw {
-                    Some(d) => d.set_wallpaper(id.as_deref(), &p),
-                    None => id.is_none() && set_classic(&p),
+                    Some(d) => d.set_wallpaper(monitor.as_deref(), &p),
+                    None => monitor.is_none() && set_classic(&p),
                 };
                 if ok {
                     got.push(p);
@@ -268,29 +480,31 @@ pub fn change(cfg: &Config, dirs: &Dirs, current: &[PathBuf], primary: (i32, i32
         prune_cache(&dirs.cache, cfg.cache_keep as usize, &keep);
     }
     let error = if errors.is_empty() { None } else { Some(errors.join("; ")) };
-    let walls = dw
-        .as_ref()
-        .map(|d| {
-            d.monitors()
-                .into_iter()
-                .map(|(id, r)| {
-                    let p = d.wallpaper_of(&id);
-                    (id, r, p)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Outcome { paths: got, error, partial, walls }
+    let walls = dw.as_ref().map(|d| d.walls()).unwrap_or_default();
+    Outcome {
+        paths: got,
+        error,
+        partial,
+        walls,
+    }
 }
 
 /// Подбирает одну картинку: из выбранного источника, при неудаче — из запасных.
-fn pick_one(cfg: &Config, dirs: &Dirs, exclude: &[PathBuf], screen: (i32, i32), wide: bool, rng: &mut Rng) -> Result<PathBuf, String> {
-    let only_fav = cfg.source == "favorites";
-    let mut order: Vec<Src> = match cfg.source.as_str() {
+fn pick_one(
+    cfg: &Config,
+    dirs: &Dirs,
+    exclude: &[PathBuf],
+    screen: (i32, i32),
+    wide: bool,
+    rng: &mut Rng,
+    api: &mut Api,
+) -> Result<PathBuf, String> {
+    let only_fav = cfg.source == Source::Favorites;
+    let mut order: Vec<Src> = match cfg.source {
         // только избранное; если оно пустое — обычные источники, чтобы обои всё же сменились
-        "favorites" => vec![Src::Favorites, Src::Wallhaven, Src::Folder, Src::Cache],
-        "folder" => vec![Src::Folder, Src::Cache],
-        "both" => {
+        Source::Favorites => vec![Src::Favorites, Src::Wallhaven, Src::Folder, Src::Cache],
+        Source::Folder => vec![Src::Folder, Src::Cache],
+        Source::Both => {
             if rng.below(2) == 0 {
                 vec![Src::Wallhaven, Src::Folder, Src::Cache]
             } else {
@@ -298,7 +512,7 @@ fn pick_one(cfg: &Config, dirs: &Dirs, exclude: &[PathBuf], screen: (i32, i32), 
             }
         }
         // источник — только Wallhaven: в свою папку не лезем (там может быть что угодно)
-        _ => vec![Src::Wallhaven, Src::Cache],
+        Source::Wallhaven => vec![Src::Wallhaven, Src::Cache],
     };
     // иногда (favorites_mix %) вместо новой картинки показываем что-то из избранного
     if !only_fav && cfg.favorites_mix > 0 && rng.below(100) < cfg.favorites_mix as usize && !list_images(&dirs.favorites).is_empty() {
@@ -307,11 +521,14 @@ fn pick_one(cfg: &Config, dirs: &Dirs, exclude: &[PathBuf], screen: (i32, i32), 
     let mut errors = Vec::new();
     for src in order {
         let got = match src {
-            Src::Wallhaven => from_wallhaven(cfg, dirs, screen, wide, rng),
-            Src::Folder => pick_local(&dirs.folder, exclude, &dirs.banned, true, rng).ok_or_else(|| tr("в своей папке нет картинок").to_string()),
+            Src::Wallhaven => wallhaven_pick(cfg, dirs, screen, wide, rng, api).map_err(FetchError::into_message),
+            Src::Folder => {
+                pick_local(&dirs.folder, exclude, &dirs.banned, true, rng).ok_or_else(|| tr("в своей папке нет картинок").to_string())
+            }
             Src::Cache => pick_cache(cfg, dirs, exclude, rng).ok_or_else(|| tr("в кэше нет картинок выбранных категорий").to_string()),
             // из избранного повтор текущей допустим, только когда кроме избранного ничего не нужно
-            Src::Favorites => pick_local(&dirs.favorites, exclude, &dirs.banned, only_fav, rng).ok_or_else(|| tr("в избранном нет других картинок").to_string()),
+            Src::Favorites => pick_local(&dirs.favorites, exclude, &dirs.banned, only_fav, rng)
+                .ok_or_else(|| tr("в избранном нет других картинок").to_string()),
         };
         match got {
             Ok(p) => {
@@ -334,7 +551,11 @@ fn pick_cache(cfg: &Config, dirs: &Dirs, exclude: &[PathBuf], rng: &mut Rng) -> 
         return pick_local(&dirs.cache, exclude, &dirs.banned, true, rng);
     }
     let tags = read_topics(&dirs.cache);
-    let ok_names: Vec<&str> = tags.iter().filter(|(_, t)| topics.iter().any(|x| x.0 == t)).map(|(n, _)| n.as_str()).collect();
+    let ok_names: Vec<&str> = tags
+        .iter()
+        .filter(|tag| topics.iter().any(|t| t.id() == tag.topic))
+        .map(|tag| tag.file.as_str())
+        .collect();
     let taken: Vec<String> = exclude.iter().map(|p| key_of(p)).collect();
     let mut all: Vec<PathBuf> = list_images(&dirs.cache)
         .into_iter()
@@ -355,38 +576,47 @@ fn pick_cache(cfg: &Config, dirs: &Dirs, exclude: &[PathBuf], rng: &mut Rng) -> 
     }
 }
 
+/// Пропорции картинок Wallhaven, ближайшие к экрану. Для экрана, повёрнутого вертикально, —
+/// вертикальные (9x16 и другие): раньше таблица была только из горизонтальных, и для такого
+/// монитора выходило «4x3» — картинка «лёжа» на «стоячем» экране.
 fn ratio_for(w: i32, h: i32) -> &'static str {
+    const LANDSCAPE: [(f32, &str); 6] = [
+        (16.0 / 9.0, "16x9"),
+        (16.0 / 10.0, "16x10"),
+        (21.0 / 9.0, "21x9"),
+        (32.0 / 9.0, "32x9"),
+        (4.0 / 3.0, "4x3"),
+        (3.0 / 2.0, "3x2"),
+    ];
+    const PORTRAIT: [(f32, &str); 3] = [(9.0 / 16.0, "9x16"), (10.0 / 16.0, "10x16"), (9.0 / 18.0, "9x18")];
     if w <= 0 || h <= 0 {
         return "16x9";
     }
     let r = w as f32 / h as f32;
-    let table = [(16.0 / 9.0, "16x9"), (16.0 / 10.0, "16x10"), (21.0 / 9.0, "21x9"), (32.0 / 9.0, "32x9"), (4.0 / 3.0, "4x3"), (3.0 / 2.0, "3x2")];
+    let table: &[(f32, &str)] = if w < h { &PORTRAIT } else { &LANDSCAPE };
     let mut best = table[0];
     for t in table {
         if (t.0 - r).abs() < (best.0 - r).abs() {
-            best = t;
+            best = *t;
         }
     }
     best.1
 }
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.trim().bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
+/// Наименьшее разрешение картинки для экрана, когда в настройках «авто»: не меньше самого экрана
+/// и не меньше 1280x720 (для вертикального экрана — 720x1280, длинной стороной вверх).
+fn auto_atleast(screen: (i32, i32)) -> String {
+    let (min_w, min_h) = if screen.0 < screen.1 { (720, 1280) } else { (1280, 720) };
+    format!("{}x{}", screen.0.max(min_w), screen.1.max(min_h))
 }
 
 /// Адрес картинки — только с сервера картинок Wallhaven по https, имя файла — только буквы,
 /// цифры, «-» и «_» и расширение jpg/jpeg/png. Так подменённый ответ не сможет записать файл
 /// куда-то за пределы кэша (например, в автозагрузку).
 fn safe_image_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://w.wallhaven.cc/") else { return false };
+    let Some(rest) = url.strip_prefix("https://w.wallhaven.cc/") else {
+        return false;
+    };
     let name = rest.rsplit('/').next().unwrap_or("");
     let Some((stem, ext)) = name.rsplit_once('.') else { return false };
     !stem.is_empty()
@@ -397,93 +627,393 @@ fn safe_image_url(url: &str) -> bool {
 
 /// Достаёт все значения "path":"..." из JSON-ответа Wallhaven (полноразмерные картинки).
 fn extract_paths(json: &str) -> Vec<String> {
-    let mut v = Vec::new();
-    let key = "\"path\":\"";
-    let mut rest = json;
-    while let Some(i) = rest.find(key) {
-        rest = &rest[i + key.len()..];
-        if let Some(end) = rest.find('"') {
-            v.push(rest[..end].replace("\\/", "/"));
-            rest = &rest[end..];
-        } else {
-            break;
-        }
-    }
-    v
+    crate::json::all_strings(json, "path")
 }
 
 /// Достаёт число из JSON по ключу, например "last_page":12.
 fn json_number(json: &str, key: &str) -> Option<usize> {
-    let pat = format!("\"{key}\":");
-    let i = json.find(&pat)? + pat.len();
-    let digits: String = json[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+    crate::json::find_all(json, key)
+        .first()
+        .and_then(|v| crate::json::as_uint(v))
+        .and_then(|n| usize::try_from(n).ok())
 }
 
-/// Подбирает и скачивает картинку с Wallhaven. `wide` — для единых обоев на несколько экранов:
-/// сначала ищем сверхширокие картинки, если их нет — просто с большим разрешением.
-/// Картинка с Wallhaven. Категорий выбрано несколько — если в одной нет ничего нового,
-/// пробуем другую (до трёх), и только потом запасной путь. Ошибку сети не повторяем.
+/// Почему Wallhaven не дал картинку. Ход программы зависит от вида ошибки, а не от её текста:
+/// текст переводится на язык интерфейса и может поменяться, вид — нет.
+#[derive(Debug, Clone, PartialEq)]
+enum FetchError {
+    /// Картинки нашлись, но все уже были (лежат в кэше или в чёрном списке).
+    AllSeen,
+    /// По этим настройкам сервер ничего не вернул.
+    NotFound,
+    /// Запросов на одну картинку сделано достаточно — дальше не спрашиваем, чтобы не засыпать сервер.
+    Exhausted,
+    /// Сервер ответил «слишком много запросов» (HTTP 429) — оставляем его в покое.
+    RateLimited,
+    /// Сервер недоступен (нет сети, нет ответа, обрыв, код ответа не 200) — готовый текст для пользователя.
+    Down(String),
+    /// Диск, негодный файл и прочее — готовый текст для пользователя.
+    Other(String),
+}
+
+impl FetchError {
+    /// «Пусто» — в другой категории может повезти. При остальных ошибках (нет сети, сервер просит
+    /// подождать) пробовать другую категорию бессмысленно: она упадёт так же, только дольше.
+    fn is_nothing(&self) -> bool {
+        matches!(self, FetchError::AllSeen | FetchError::NotFound)
+    }
+
+    /// После такой ошибки в сеть до конца этой смены обоев не ходим вовсе (ни за другой категорией,
+    /// ни за картинкой для соседнего монитора): сервер недоступен или просит подождать.
+    fn stops_session(&self) -> bool {
+        matches!(self, FetchError::RateLimited | FetchError::Down(_))
+    }
+
+    /// Текст для пользователя (на языке интерфейса).
+    fn into_message(self) -> String {
+        match self {
+            FetchError::AllSeen | FetchError::Exhausted => tr("на Wallhaven не нашлось новых картинок (все уже были)").into(),
+            FetchError::NotFound => tr("Wallhaven ничего не нашёл по этим настройкам").into(),
+            FetchError::RateLimited => tr("Wallhaven просит подождать: слишком много запросов").into(),
+            FetchError::Down(e) | FetchError::Other(e) => e,
+        }
+    }
+}
+
+/// Ошибки диска приходят готовым текстом — через «?» они становятся «прочими».
+impl From<String> for FetchError {
+    fn from(e: String) -> Self {
+        FetchError::Other(e)
+    }
+}
+
+/// Сбой запроса — в вид ошибки подбора: по нему решаем, ходить ли в сеть дальше.
+impl From<http::Fail> for FetchError {
+    fn from(f: http::Fail) -> Self {
+        match f.kind {
+            http::FailKind::TooMany => FetchError::RateLimited,
+            http::FailKind::Network | http::FailKind::Status(_) => FetchError::Down(f.text),
+            http::FailKind::Other => FetchError::Other(f.text),
+        }
+    }
+}
+
+// --- бережное обращение с Wallhaven: счёт запросов, паузы, остановка при сбое ---
+
+/// Сколько запросов поиска делаем ради одной картинки. Раньше их могло быть до 24 подряд
+/// (3 категории × 2 варианта размера × 4 страницы) — при сбое сервиса так можно получить блокировку.
+const SEARCH_LIMIT: u32 = 8;
+/// Пауза между запросами поиска, мс (перед первым запросом смены паузы нет).
+const SEARCH_PAUSE_MS: u64 = 400;
+/// Сколько секунд не трогаем Wallhaven после ответа «слишком много запросов» (его предел — в минуту).
+const COOLDOWN_SECS: u64 = 90;
+
+/// Сеть для подбора картинок. Вынесена в интерфейс, чтобы всю цепочку запросов (счёт, паузы,
+/// остановку при сбое) можно было проверить без настоящей сети.
+trait Net {
+    /// Запрос поиска: адрес → текст ответа (JSON).
+    fn search(&mut self, url: &str) -> Result<String, http::Fail>;
+    /// Скачать картинку в файл.
+    fn download(&mut self, url: &str, dst: &Path) -> Result<(), http::Fail>;
+    /// Подождать столько миллисекунд.
+    fn pause(&mut self, ms: u64);
+    /// Текущее время, секунды (как util::now_unix).
+    fn now(&mut self) -> u64;
+}
+
+/// Настоящая сеть.
+struct RealNet;
+
+impl Net for RealNet {
+    fn search(&mut self, url: &str) -> Result<String, http::Fail> {
+        http::get_text_ex(url)
+    }
+
+    fn download(&mut self, url: &str, dst: &Path) -> Result<(), http::Fail> {
+        http::download_ex(url, dst)
+    }
+
+    fn pause(&mut self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
+    fn now(&mut self) -> u64 {
+        crate::util::now_unix()
+    }
+}
+
+/// До какого времени (секунды, как util::now_unix) не трогаем Wallhaven: он ответил «слишком много
+/// запросов». Живёт между сменами обоев — иначе следующая смена (повтор по таймеру или нетерпеливое
+/// «Следующие обои») сразу постучалась бы снова и продлила блокировку.
+struct Cooldown(std::sync::atomic::AtomicU64);
+
+impl Cooldown {
+    const fn new() -> Self {
+        Cooldown(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    fn start(&self, now: u64) {
+        self.0.store(now + COOLDOWN_SECS, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn active(&self, now: u64) -> bool {
+        now < self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+static WALLHAVEN_COOLDOWN: Cooldown = Cooldown::new();
+
+/// Обращения к Wallhaven за одну смену обоев (на все мониторы): считает запросы, держит паузы
+/// и после сбоя сети или ответа «слишком много запросов» больше в сеть не ходит.
+struct Api<'a> {
+    net: &'a mut dyn Net,
+    cooldown: &'a Cooldown,
+    /// Сколько запросов поиска сделано ради текущей картинки.
+    searches: u32,
+    /// В этой смене уже был запрос (перед следующим нужна пауза).
+    asked: bool,
+    /// Почему в сеть больше не ходим (до конца смены).
+    stopped: Option<FetchError>,
+}
+
+impl<'a> Api<'a> {
+    fn new(net: &'a mut dyn Net, cooldown: &'a Cooldown) -> Self {
+        Api {
+            net,
+            cooldown,
+            searches: 0,
+            asked: false,
+            stopped: None,
+        }
+    }
+
+    /// Начинаем подбирать следующую картинку — счёт запросов заново.
+    fn next_picture(&mut self) {
+        self.searches = 0;
+    }
+
+    /// Запомнить ошибку, после которой в сеть не ходим, и вернуть её же.
+    fn fail(&mut self, e: FetchError) -> FetchError {
+        if e == FetchError::RateLimited {
+            let now = self.net.now();
+            self.cooldown.start(now);
+        }
+        if e.stops_session() {
+            self.stopped = Some(e.clone());
+        }
+        e
+    }
+
+    /// Можно ли идти в сеть: не было ли сбоя в этой смене и не просил ли сервер подождать.
+    fn check(&mut self) -> Result<(), FetchError> {
+        if let Some(e) = &self.stopped {
+            return Err(e.clone());
+        }
+        let now = self.net.now();
+        if self.cooldown.active(now) {
+            self.stopped = Some(FetchError::RateLimited);
+            return Err(FetchError::RateLimited);
+        }
+        Ok(())
+    }
+
+    /// Запрос поиска — с проверками, счётом и паузой.
+    fn search(&mut self, url: &str) -> Result<String, FetchError> {
+        self.check()?;
+        if self.searches >= SEARCH_LIMIT {
+            return Err(FetchError::Exhausted);
+        }
+        if self.asked {
+            self.net.pause(SEARCH_PAUSE_MS);
+        }
+        self.asked = true;
+        self.searches += 1;
+        let res = self.net.search(url);
+        res.map_err(|f| self.fail(f.into()))
+    }
+
+    /// Скачать картинку.
+    fn download(&mut self, url: &str, dst: &Path) -> Result<(), FetchError> {
+        self.check()?;
+        let res = self.net.download(url, dst);
+        res.map_err(|f| self.fail(f.into()))
+    }
+}
+
+/// Сколько категорий пробуем за одну смену обоев, прежде чем идти запасным путём.
+const TOPIC_TRIES: usize = 3;
+
+/// Картинка с Wallhaven — самостоятельный вызов (проверка загрузки из командной строки).
+/// При смене обоев используется wallhaven_pick с общим на все мониторы счётом запросов.
 pub fn from_wallhaven(cfg: &Config, dirs: &Dirs, screen: (i32, i32), wide: bool, rng: &mut Rng) -> Result<PathBuf, String> {
+    let mut net = RealNet;
+    let mut api = Api::new(&mut net, &WALLHAVEN_COOLDOWN);
+    wallhaven_pick(cfg, dirs, screen, wide, rng, &mut api).map_err(FetchError::into_message)
+}
+
+/// Картинка с Wallhaven. `wide` — для единых обоев на несколько экранов: сначала ищем сверхширокие
+/// картинки, если их нет — просто с большим разрешением. Категорий выбрано несколько — если в одной
+/// нет ничего нового, пробуем другую (до трёх), и только потом запасной путь. Ошибку сети не повторяем.
+fn wallhaven_pick(cfg: &Config, dirs: &Dirs, screen: (i32, i32), wide: bool, rng: &mut Rng, api: &mut Api) -> Result<PathBuf, FetchError> {
+    api.next_picture();
     let mut topics = selected_topics(&cfg.topics);
     if topics.is_empty() {
-        return wallhaven_one(cfg, dirs, screen, wide, rng, None);
+        return wallhaven_one(cfg, dirs, screen, wide, rng, api, None);
     }
     for i in (1..topics.len()).rev() {
         let j = rng.below(i + 1);
         topics.swap(i, j);
     }
-    let nothing = [tr("на Wallhaven не нашлось новых картинок (все уже были)"), tr("Wallhaven ничего не нашёл по этим настройкам")];
-    let mut last = String::new();
-    for t in topics.into_iter().take(3) {
-        match wallhaven_one(cfg, dirs, screen, wide, rng, Some(t)) {
+    try_topics(topics, |t| wallhaven_one(cfg, dirs, screen, wide, rng, api, Some(t)))
+}
+
+/// Перебирает категории (не больше TOPIC_TRIES): «пусто» — берём следующую, любая другая ошибка —
+/// сразу выходим. Если пусто везде — возвращаем ошибку последней попытки.
+/// `fetch` вынесен параметром, чтобы эту цепочку можно было проверить без сети.
+fn try_topics<T>(
+    topics: impl IntoIterator<Item = T>,
+    mut fetch: impl FnMut(T) -> Result<PathBuf, FetchError>,
+) -> Result<PathBuf, FetchError> {
+    let mut last = FetchError::NotFound;
+    for t in topics.into_iter().take(TOPIC_TRIES) {
+        match fetch(t) {
             Ok(p) => return Ok(p),
-            Err(e) if nothing.contains(&e.as_str()) => last = e,
+            Err(e) if e.is_nothing() => last = e,
             Err(e) => return Err(e),
         }
     }
     Err(last)
 }
 
-type Topic = (&'static str, &'static str, &'static str, &'static str);
+/// Что ищем на Wallhaven — одинаково для всех страниц одного запроса.
+#[derive(Debug, PartialEq)]
+struct Search {
+    query: String,
+    categories: String,  // general/anime/people, например 100
+    top_range: String,   // за какой срок брать популярное
+    topic: &'static str, // id категории для cache\topics.txt (пусто — свой запрос)
+}
 
-fn wallhaven_one(cfg: &Config, dirs: &Dirs, screen: (i32, i32), wide: bool, rng: &mut Rng, chosen: Option<&'static Topic>) -> Result<PathBuf, String> {
-    let auto_atleast = cfg.atleast.eq_ignore_ascii_case("auto") || cfg.atleast.is_empty();
-    // варианты (минимальное разрешение, пропорции) — пробуем по очереди
-    let variants: Vec<(String, String)> = if wide {
-        let h = screen.1.clamp(720, 2160);
-        vec![
-            (format!("{}x{}", screen.0.min(3440), h), "21x9,32x9,48x9".to_string()),
-            (format!("{}x{}", screen.0.min(3840), h), "16x9,16x10".to_string()),
-        ]
-    } else {
-        let atleast = if auto_atleast { format!("{}x{}", screen.0.max(1280), screen.1.max(720)) } else { cfg.atleast.clone() };
-        let ratios = if cfg.ratios.eq_ignore_ascii_case("auto") { ratio_for(screen.0, screen.1).to_string() } else { cfg.ratios.clone() };
-        vec![(atleast, ratios)]
-    };
-    let random = cfg.sorting == "random";
-    // категория (выбрал from_wallhaven); без категорий — свой запрос из настроек
-    let (query, categories, top_range, topic) = match chosen {
-        None => (cfg.query.trim().to_string(), cfg.categories.clone(), cfg.top_range.clone(), ""),
+/// Условия поиска: по выбранной категории или, если категорий нет, по своему запросу из настроек.
+fn search_terms(cfg: &Config, chosen: Option<&'static Topic>) -> Search {
+    match chosen {
+        None => Search {
+            query: cfg.query.trim().to_string(),
+            categories: cfg.categories.clone(),
+            top_range: cfg.top_range.clone(),
+            topic: "",
+        },
         Some(t) => {
             // в узкой категории за месяц бывает всего несколько картинок — берём популярное за год
-            let range = if cfg.top_range == "1M" { "1y".to_string() } else { cfg.top_range.clone() };
-            (topic_query(t), t.3.to_string(), range, t.0)
+            let top_range = if cfg.top_range == "1M" {
+                "1y".to_string()
+            } else {
+                cfg.top_range.clone()
+            };
+            Search {
+                query: topic_query(t),
+                categories: t.categories().to_string(),
+                top_range,
+                topic: t.id(),
+            }
         }
+    }
+}
+
+/// Вариант поиска: какие картинки просим у Wallhaven.
+#[derive(Debug, PartialEq)]
+struct Variant {
+    /// Наименьшее разрешение, например «1920x1080».
+    atleast: String,
+    /// Пропорции через запятую, например «16x9,16x10» (пусто — любые).
+    ratios: String,
+}
+
+/// Варианты поиска — пробуем по очереди.
+fn search_variants(cfg: &Config, screen: (i32, i32), wide: bool) -> Vec<Variant> {
+    if wide {
+        let h = screen.1.clamp(720, 2160);
+        return vec![
+            Variant {
+                atleast: format!("{}x{}", screen.0.min(3440), h),
+                ratios: "21x9,32x9,48x9".to_string(),
+            },
+            Variant {
+                atleast: format!("{}x{}", screen.0.min(3840), h),
+                ratios: "16x9,16x10".to_string(),
+            },
+        ];
+    }
+    let auto_size = cfg.atleast.eq_ignore_ascii_case("auto") || cfg.atleast.is_empty();
+    let atleast = if auto_size { auto_atleast(screen) } else { cfg.atleast.clone() };
+    let ratios = if cfg.ratios.eq_ignore_ascii_case("auto") {
+        ratio_for(screen.0, screen.1).to_string()
+    } else {
+        cfg.ratios.clone()
     };
+    vec![Variant { atleast, ratios }]
+}
+
+/// Адрес поиска Wallhaven без сортировки и номера страницы (они дописываются для каждой попытки).
+/// Пустые пропорции и пустой запрос в адрес не попадают.
+fn search_base(categories: &str, atleast: &str, ratios: &str, query: &str) -> String {
+    let mut base = format!(
+        "https://wallhaven.cc/api/v1/search?categories={}&purity=100&atleast={}",
+        url_encode(categories),
+        url_encode(atleast)
+    );
+    if !ratios.is_empty() {
+        // запятая между пропорциями должна остаться запятой
+        base += &format!("&ratios={}", url_encode(ratios).replace("%2C", ","));
+    }
+    if !query.is_empty() {
+        base += &format!("&q={}", url_encode(query));
+    }
+    base
+}
+
+/// Адрес случайной выборки: `seed` — затравка, с ней сервер отдаёт каждый раз другой набор.
+fn random_url(base: &str, seed: &str) -> String {
+    format!("{base}&sorting=random&seed={seed}")
+}
+
+/// Адрес страницы списка популярного за срок `top_range`.
+fn toplist_url(base: &str, top_range: &str, page: usize) -> String {
+    format!("{base}&sorting=toplist&topRange={}&page={page}", url_encode(top_range))
+}
+
+/// Имя файла из адреса картинки (то, что после последнего «/»).
+fn file_name_of(url: &str) -> &str {
+    url.rsplit('/').next().unwrap_or("")
+}
+
+/// Картинка новая: её нет в кэше и она не в чёрном списке.
+fn is_fresh(url: &str, cache: &Path, banned: &[String]) -> bool {
+    let name = file_name_of(url);
+    !name.is_empty() && !cache.join(name).exists() && !banned.contains(&key_of(Path::new(name)))
+}
+
+/// Одна попытка: картинка по одной категории (или по своему запросу, если `chosen` — None).
+fn wallhaven_one(
+    cfg: &Config,
+    dirs: &Dirs,
+    screen: (i32, i32),
+    wide: bool,
+    rng: &mut Rng,
+    api: &mut Api,
+    chosen: Option<&'static Topic>,
+) -> Result<PathBuf, FetchError> {
+    let random = cfg.sorting == Sorting::Random;
+    // категория (выбрал wallhaven_pick); без категорий — свой запрос из настроек
+    let Search {
+        query,
+        categories,
+        top_range,
+        topic,
+    } = search_terms(cfg, chosen);
     let mut all_seen = false;
-    for (atleast, ratios) in variants {
-        let mut base = format!(
-            "https://wallhaven.cc/api/v1/search?categories={}&purity=100&atleast={}",
-            url_encode(&categories),
-            url_encode(&atleast)
-        );
-        if !ratios.is_empty() {
-            base += &format!("&ratios={}", url_encode(&ratios).replace("%2C", ","));
-        }
-        if !query.is_empty() {
-            base += &format!("&q={}", url_encode(&query));
-        }
+    for Variant { atleast, ratios } in search_variants(cfg, screen, wide) {
+        let base = search_base(&categories, &atleast, &ratios, &query);
         let mut last_page = 0usize; // сколько всего страниц — узнаём из первого ответа
         let mut page = 1usize;
         // несколько попыток: если на странице всё уже было — берём другую
@@ -492,13 +1022,18 @@ fn wallhaven_one(cfg: &Config, dirs: &Dirs, screen: (i32, i32), wide: bool, rng:
                 let seed: String = (0..6)
                     .map(|_| b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.below(36)] as char)
                     .collect();
-                format!("{base}&sorting=random&seed={seed}")
+                random_url(&base, &seed)
             } else {
                 // берём случайную страницу из первых восьми (самые популярные)
-                page = if last_page == 0 { 1 + rng.below(3) } else { 1 + rng.below(last_page.min(8)) };
-                format!("{base}&sorting=toplist&topRange={}&page={page}", url_encode(&top_range))
+                page = if last_page == 0 {
+                    1 + rng.below(3)
+                } else {
+                    1 + rng.below(last_page.min(8))
+                };
+                toplist_url(&base, &top_range, page)
             };
-            let json = http::get_text(&url)?;
+            // сбой сети, «слишком много запросов» или исчерпанный счёт запросов — сразу выходим
+            let json = api.search(&url)?;
             last_page = json_number(&json, "last_page").unwrap_or(1).max(1);
             let paths: Vec<String> = extract_paths(&json).into_iter().filter(|p| safe_image_url(p)).collect();
             if paths.is_empty() {
@@ -509,35 +1044,30 @@ fn wallhaven_one(cfg: &Config, dirs: &Dirs, screen: (i32, i32), wide: bool, rng:
                 }
                 break; // в этом варианте ничего нет — пробуем следующий
             }
-            let fresh: Vec<&String> = paths
-                .iter()
-                .filter(|p| {
-                    let name = p.rsplit('/').next().unwrap_or("");
-                    !name.is_empty() && !dirs.cache.join(name).exists() && !dirs.banned.contains(&key_of(Path::new(name)))
-                })
-                .collect();
+            let fresh: Vec<&String> = paths.iter().filter(|p| is_fresh(p, &dirs.cache, &dirs.banned)).collect();
             if fresh.is_empty() {
                 all_seen = true;
                 continue;
             }
             let pick = fresh[rng.below(fresh.len())];
-            let name = pick.rsplit('/').next().unwrap();
+            let name = file_name_of(pick);
             let dst = dirs.cache.join(name);
-            http::download(pick, &dst)?;
+            api.download(pick, &dst)?;
             remember_topic(&dirs.cache, name, topic);
             return Ok(dst);
         }
     }
-    if all_seen {
-        Err(tr("на Wallhaven не нашлось новых картинок (все уже были)").into())
-    } else {
-        Err(tr("Wallhaven ничего не нашёл по этим настройкам").into())
-    }
+    Err(if all_seen { FetchError::AllSeen } else { FetchError::NotFound })
 }
 
 fn list_images(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
-        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file() && is_image(p)).collect())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && is_image(p))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -558,7 +1088,14 @@ fn pick_local(dir: &Path, exclude: &[PathBuf], banned: &[String], repeat: bool, 
     }
 }
 
-/// Оставляет в кэше только `keep` самых свежих файлов.
+/// Один и тот же файл? В Windows регистр букв в пути не различается, а «/» и «\\» равноправны:
+/// `C:\\Cache\\A.JPG` и `c:/cache/a.jpg` — это один файл.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// Оставляет в кэше только `keep` самых свежих файлов; текущие обои (`current`) не удаляет никогда.
 fn prune_cache(cache: &Path, keep: usize, current: &[PathBuf]) {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(cache)
         .map(|rd| {
@@ -584,9 +1121,13 @@ fn prune_cache(cache: &Path, keep: usize, current: &[PathBuf]) {
     if files.len() <= keep.max(2) {
         return;
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    // сначала самые свежие
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     for (_, p) in files.into_iter().skip(keep.max(2)) {
-        if !current.contains(&p) {
+        // Сравниваем без учёта регистра: путь текущих обоев приходит и от Windows, и из state.txt —
+        // буква диска или имя папки там могут быть набраны иначе, чем отдаёт чтение папки. Со строгим
+        // сравнением такой файл считался «не текущим» и удалялся — обои пропадали с рабочего стола.
+        if !current.iter().any(|c| same_file(c, &p)) {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -595,144 +1136,159 @@ fn prune_cache(cache: &Path, keep: usize, current: &[PathBuf]) {
     if !tags.is_empty() {
         let kept: String = tags
             .iter()
-            .filter(|(n, _)| cache.join(n).exists())
-            .map(|(n, t)| format!("{n}\t{t}\n"))
+            .filter(|tag| cache.join(&tag.file).exists())
+            .map(|tag| format!("{}\t{}\n", tag.file, tag.topic))
             .collect();
-        let _ = std::fs::write(topics_file(cache), kept);
+        // через временный файл: сбой посреди записи не оставит от списка обрубок
+        if let Err(e) = write_atomic(&topics_file(cache), kept.as_bytes()) {
+            crate::util::log(&format!("не удалось обновить список категорий кэша: {e}"));
+        }
     }
 }
 
 // --- установка обоев через COM-интерфейс IDesktopWallpaper (с плавным переходом, по мониторам) ---
 
-#[repr(C)]
-struct IDesktopWallpaperVtbl {
-    query_interface: usize,
-    add_ref: usize,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-    set_wallpaper: unsafe extern "system" fn(*mut c_void, *const u16, *const u16) -> i32,
-    get_wallpaper: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut u16) -> i32,
-    get_monitor_device_path_at: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16) -> i32,
-    get_monitor_device_path_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
-    get_monitor_rect: unsafe extern "system" fn(*mut c_void, *const u16, *mut RECT) -> i32,
-    set_background_color: usize,
-    get_background_color: usize,
-    set_position: unsafe extern "system" fn(*mut c_void, i32) -> i32,
-}
-
-use windows_sys::Win32::Foundation::RECT;
-
 /// Инициализация COM на время жизни потока.
-pub struct ComGuard(bool);
+/// Второе поле запрещает передавать сторожа в другой поток: закрывать COM нужно там же, где открыли.
+pub struct ComGuard(bool, std::marker::PhantomData<*const ()>);
 impl ComGuard {
     pub fn new() -> Self {
-        let hr = unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), windows_sys::Win32::System::Com::COINIT_MULTITHREADED as _) };
-        ComGuard(hr >= 0)
+        // SAFETY: указателей на наши данные вызов не получает (первый параметр зарезервирован — None).
+        // На каждый удачный вызов (в том числе «COM здесь уже открыт») нужен парный CoUninitialize —
+        // его делает Drop, и в этом же потоке: сторож в другой поток не передаётся (см. поле выше).
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        ComGuard(hr.is_ok(), std::marker::PhantomData)
     }
 }
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
-            unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+            // SAFETY: пара к удачному CoInitializeEx из new() в этом же потоке. Обёртки COM-объектов
+            // объявляют после сторожа, поэтому они уничтожаются раньше и к закрытому COM не обращаются.
+            unsafe { CoUninitialize() };
         }
     }
 }
 
 /// Обёртка над системным объектом «обои рабочего стола».
-pub struct DesktopWallpaper(*mut c_void);
+/// Счётчик ссылок ведёт сам IDesktopWallpaper: при уничтожении обёртки объект освобождается.
+pub struct DesktopWallpaper(IDesktopWallpaper);
+
+/// Забирает строку, которую COM выделил для нас: копирует её (без нуля на конце) и освобождает память.
+///
+/// # Safety
+/// `p` — либо пустой указатель, либо строка UTF-16 с нулём на конце, выделенная CoTaskMemAlloc
+/// (так отдают строки методы IDesktopWallpaper) и ещё не освобождённая. После вызова `p` недействителен.
+unsafe fn take_wide(p: PWSTR) -> Option<Vec<u16>> {
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: по условию функции p указывает на строку с нулём на конце; копируем её до освобождения.
+    let v = unsafe { p.as_wide() }.to_vec();
+    // SAFETY: память выделена CoTaskMemAlloc, владеем ею мы и освобождаем ровно один раз.
+    unsafe { CoTaskMemFree(Some(p.0 as *const c_void)) };
+    Some(v)
+}
 
 impl DesktopWallpaper {
     pub fn new() -> Option<Self> {
-        use windows_sys::core::GUID;
-        use windows_sys::Win32::System::Com::*;
-        let clsid = GUID::from_u128(0xC2CF3110_460E_4fc1_B9D0_8A1C0C9CC4BD);
-        let iid = GUID::from_u128(0xB92B56A9_8B55_4E14_9A89_0199BBB6F93B);
-        let mut obj: *mut c_void = std::ptr::null_mut();
-        let hr = unsafe { CoCreateInstance(&clsid, std::ptr::null_mut(), CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER, &iid, &mut obj) };
-        if hr >= 0 && !obj.is_null() {
-            Some(DesktopWallpaper(obj))
-        } else {
-            None
-        }
+        // SAFETY: идентификатор класса — константа, внешнего объекта нет (None). Если COM в этом потоке
+        // не открыт (нет ComGuard), вызов просто вернёт ошибку. Полученный указатель принадлежит нам.
+        let obj: windows::core::Result<IDesktopWallpaper> =
+            unsafe { CoCreateInstance(&CLSID_DESKTOP_WALLPAPER, None, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER) };
+        obj.ok().map(DesktopWallpaper)
     }
 
-    fn vt(&self) -> &IDesktopWallpaperVtbl {
-        unsafe { &**(self.0 as *mut *const IDesktopWallpaperVtbl) }
-    }
-
-    unsafe fn take_string(p: *mut u16) -> Option<String> {
-        if p.is_null() {
-            return None;
-        }
-        let mut n = 0;
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-        windows_sys::Win32::System::Com::CoTaskMemFree(p as *const c_void);
-        Some(s)
-    }
-
-    /// Подключённые мониторы: (идентификатор для Windows, прямоугольник на экране).
-    pub fn monitors(&self) -> Vec<(Vec<u16>, RECT)> {
+    /// Подключённые мониторы (отключённые, у которых нет прямоугольника, пропущены).
+    pub fn monitors(&self) -> Vec<DesktopMonitor> {
         let mut v = Vec::new();
-        unsafe {
-            let mut n = 0u32;
-            if (self.vt().get_monitor_device_path_count)(self.0, &mut n) < 0 {
-                return v;
-            }
-            for i in 0..n {
-                let mut p: *mut u16 = std::ptr::null_mut();
-                if (self.vt().get_monitor_device_path_at)(self.0, i, &mut p) < 0 {
-                    continue;
-                }
-                let Some(id) = Self::take_string(p) else { continue };
-                let wid = crate::util::wide(&id);
-                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                // для отключённых мониторов Windows не отдаёт прямоугольник — пропускаем их
-                if (self.vt().get_monitor_rect)(self.0, wid.as_ptr(), &mut r) == 0 && r.right > r.left && r.bottom > r.top {
-                    v.push((wid, r));
-                }
+        // SAFETY: self.0 — живой интерфейс (держим ссылку), вызываем в потоке, где он создан.
+        let Ok(n) = (unsafe { self.0.GetMonitorDevicePathCount() }) else {
+            return v;
+        };
+        for i in 0..n {
+            // SAFETY: то же; номер монитора в пределах только что полученного количества.
+            let Ok(p) = (unsafe { self.0.GetMonitorDevicePathAt(i) }) else {
+                continue;
+            };
+            // SAFETY: строку только что выделил для нас COM, больше её никто не освободит.
+            let Some(mut id) = (unsafe { take_wide(p) }) else { continue };
+            id.push(0);
+            let mut r = windows::Win32::Foundation::RECT::default();
+            // Для отключённых мониторов Windows отвечает «успех, но прямоугольника нет» (S_FALSE).
+            // Удобная обёртка GetMonitorRECT считает это успехом, поэтому зовём метод напрямую
+            // и принимаем только точный S_OK — отключённые мониторы пропускаем.
+            // SAFETY: self.0 — живой интерфейс, таблица методов — его собственная; id — наша строка
+            // с нулём на конце, r — наша переменная; обе живут дольше вызова.
+            let hr = unsafe { (Interface::vtable(&self.0).GetMonitorRECT)(Interface::as_raw(&self.0), PCWSTR(id.as_ptr()), &mut r) };
+            if hr == S_OK && r.right > r.left && r.bottom > r.top {
+                v.push(DesktopMonitor {
+                    id,
+                    rect: RECT {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    },
+                });
             }
         }
         v
     }
 
-    /// Какие обои сейчас стоят на мониторе.
-    pub fn wallpaper_of(&self, id: &[u16]) -> Option<PathBuf> {
-        unsafe {
-            let mut p: *mut u16 = std::ptr::null_mut();
-            if (self.vt().get_wallpaper)(self.0, id.as_ptr(), &mut p) < 0 {
-                return None;
-            }
-            Self::take_string(p).filter(|s| !s.is_empty()).map(PathBuf::from)
-        }
+    /// Что сейчас стоит на каждом подключённом мониторе.
+    pub fn walls(&self) -> Vec<MonitorWall> {
+        self.monitors()
+            .into_iter()
+            .map(|DesktopMonitor { id, rect }| {
+                let file = self.wallpaper_of(&id);
+                MonitorWall { id, rect, file }
+            })
+            .collect()
     }
 
-    /// Ставит обои на монитор (None — на все сразу).
+    /// Какие обои сейчас стоят на мониторе. `id` — идентификатор из monitors() (с нулём на конце).
+    pub fn wallpaper_of(&self, id: &[u16]) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        // без нуля в срезе Windows читала бы память за его концом
+        if !id.contains(&0) {
+            return None;
+        }
+        // SAFETY: self.0 — живой интерфейс; id — строка с нулём (проверили выше), живёт дольше вызова.
+        let p = unsafe { self.0.GetWallpaper(PCWSTR(id.as_ptr())) }.ok()?;
+        // SAFETY: строку только что выделил для нас COM, больше её никто не освободит.
+        let w = unsafe { take_wide(p) }?;
+        (!w.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&w)))
+    }
+
+    /// Ставит обои на монитор (None — на все сразу). `id` — идентификатор из monitors().
     pub fn set_wallpaper(&self, id: Option<&[u16]>, path: &Path) -> bool {
+        // без нуля в срезе Windows читала бы память за его концом
+        if id.is_some_and(|s| !s.contains(&0)) {
+            return false;
+        }
         let wpath = wide_os(path.as_os_str());
-        unsafe { (self.vt().set_wallpaper)(self.0, id.map(|s| s.as_ptr()).unwrap_or(std::ptr::null()), wpath.as_ptr()) >= 0 }
+        let monitor = PCWSTR(id.map_or(std::ptr::null(), |s| s.as_ptr()));
+        // SAFETY: self.0 — живой интерфейс; monitor — пустой указатель («все мониторы») или строка
+        // с нулём (проверили выше); wpath — наша строка с нулём; обе живут дольше вызова.
+        unsafe { self.0.SetWallpaper(monitor, PCWSTR(wpath.as_ptr())) }.is_ok()
     }
 
     pub fn set_position(&self, pos: i32) {
-        unsafe { (self.vt().set_position)(self.0, pos) };
+        // SAFETY: self.0 — живой интерфейс; параметр — число, указателей нет.
+        // Ошибку не разбираем: неизвестный способ Windows отклонит сама, обои останутся как были.
+        let _ = unsafe { self.0.SetPosition(DESKTOP_WALLPAPER_POSITION(pos)) };
     }
 }
 
-impl Drop for DesktopWallpaper {
-    fn drop(&mut self) {
-        unsafe { (self.vt().release)(self.0) };
-    }
-}
-
-fn fit_code(fit: &str) -> i32 {
+fn fit_code(fit: WallFit) -> i32 {
     match fit {
-        "center" => 0,
-        "tile" => 1,
-        "stretch" => 2,
-        "fit" => 3,
-        "span" => 5,
-        _ => 4, // fill
+        WallFit::Center => 0,
+        WallFit::Tile => 1,
+        WallFit::Stretch => 2,
+        WallFit::Fit => 3,
+        WallFit::Fill => 4,
+        WallFit::Span => 5,
     }
 }
 
@@ -740,13 +1296,26 @@ fn fit_code(fit: &str) -> i32 {
 fn set_classic(path: &Path) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let wpath = wide_os(path.as_os_str());
-    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, wpath.as_ptr() as *mut c_void, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != 0 }
+    // SAFETY: wpath — наша строка с нулём на конце, живёт дольше вызова. Windows её только читает
+    // (указатель «изменяемый» лишь потому, что параметр общий для разных действий).
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            wpath.as_ptr() as *mut c_void,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        ) != 0
+    }
 }
 
 /// Меняет только способ растяжения обоев (заполнить/вписать/...), картинки остаются.
-pub fn set_fit(fit: &str) {
+pub fn set_fit(fit: WallFit) {
     let _com = ComGuard::new();
     if let Some(d) = DesktopWallpaper::new() {
         d.set_position(fit_code(fit));
     }
 }
+
+// Тесты лежат отдельно — в src/wallpaper/tests.rs.
+#[cfg(test)]
+mod tests;
