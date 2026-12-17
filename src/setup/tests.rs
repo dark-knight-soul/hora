@@ -41,80 +41,6 @@ fn setup_names() {
 }
 
 #[test]
-fn run_value_parsing() {
-    let exe = Path::new(r"C:\Users\me\AppData\Local\Programs\Hora\Hora.exe");
-    let quoted = format!("\"{}\"", exe.display());
-    // так пишет сама программа: путь в кавычках
-    assert_eq!(run_value_exe(&quoted), exe);
-    assert_eq!(run_value_exe(&format!("  {quoted}  ")), exe, "пробелы по краям");
-    // после кавычек — параметры: путь кончается на закрывающей кавычке
-    assert_eq!(run_value_exe(&format!("{quoted} --tray --x \"y z\"")), exe);
-    // без кавычек — строка целиком, пробелы в пути остаются на месте
-    assert_eq!(
-        run_value_exe(r"C:\Program Files\Hora\Hora.exe"),
-        Path::new(r"C:\Program Files\Hora\Hora.exe")
-    );
-    assert_eq!(run_value_exe(r"  C:\Hora\Hora.exe "), Path::new(r"C:\Hora\Hora.exe"));
-    // кривые значения не роняют разбор
-    assert_eq!(
-        run_value_exe(r#"C:\Hora\Hora.exe""#),
-        Path::new(r"C:\Hora\Hora.exe"),
-        "лишняя кавычка в конце"
-    );
-    assert_eq!(
-        run_value_exe(r#""C:\Hora\Hora.exe"#),
-        Path::new(r"C:\Hora\Hora.exe"),
-        "кавычку не закрыли"
-    );
-    assert_eq!(
-        run_value_exe(r#"" C:\Hora\Hora.exe ""#),
-        Path::new(r"C:\Hora\Hora.exe"),
-        "пробелы внутри кавычек"
-    );
-    assert_eq!(run_value_exe(""), Path::new(""));
-    assert_eq!(run_value_exe("\"\""), Path::new(""));
-}
-
-#[test]
-fn inside_dir_ignores_case() {
-    let dir = Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora");
-    assert!(inside_dir(Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora\Hora.exe"), dir));
-    // тот самый случай: в автозапуске путь записан другим регистром
-    assert!(inside_dir(Path::new(r"c:\users\me\appdata\local\programs\hora\hora.exe"), dir));
-    assert!(inside_dir(Path::new(r"C:\USERS\ME\APPDATA\LOCAL\PROGRAMS\HORA\HORA.EXE"), dir));
-    assert!(
-        inside_dir(Path::new(r"D:\Программы\HORA\Hora.exe"), Path::new(r"d:\ПРОГРАММЫ\hora")),
-        "кириллица"
-    );
-    assert!(
-        inside_dir(Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora\bin\Hora.exe"), dir),
-        "глубже"
-    );
-    assert!(
-        inside_dir(Path::new(r"C:\Hora\Hora.exe"), Path::new(r"C:\Hora\")),
-        "черта на конце папки"
-    );
-    assert!(inside_dir(Path::new("C:/Hora/Hora.exe"), Path::new(r"C:\Hora")), "прямые черты");
-    // соседняя папка с похожим началом имени — чужая (переносная копия рядом)
-    assert!(!inside_dir(Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora2\Hora.exe"), dir));
-    assert!(!inside_dir(Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora.exe"), dir));
-    assert!(
-        !inside_dir(Path::new(r"D:\Users\Me\AppData\Local\Programs\Hora\Hora.exe"), dir),
-        "другой диск"
-    );
-    assert!(!inside_dir(Path::new(r"C:\Users\Me"), dir), "путь короче папки");
-    assert!(!inside_dir(Path::new(""), dir));
-    assert!(
-        !inside_dir(Path::new(r"C:\Hora\Hora.exe"), Path::new("")),
-        "пустая папка ничего не содержит"
-    );
-    // вместе с разбором значения из реестра: кавычки, параметры и другой регистр
-    let target = run_value_exe(r#""c:\users\me\appdata\local\programs\hora\Hora.exe" --tray"#);
-    assert!(inside_dir(&target, dir));
-    assert!(!inside_dir(&run_value_exe(r#""D:\Portable\Hora\Hora.exe""#), dir));
-}
-
-#[test]
 fn uninstall_commands() {
     let exe = r"C:\Program Files\Hora\Hora.exe";
     assert_eq!(uninstall_command(exe, false), r#""C:\Program Files\Hora\Hora.exe" --uninstall"#);
@@ -426,4 +352,43 @@ fn personal_data_survives_a_declined_uninstall() {
     assert!(!may_remove_personal(false, None));
     // помощник запустился, но удалить не смог
     assert!(!may_remove_personal(false, Some(1)));
+}
+
+#[test]
+fn inside_dir_ignores_case() {
+    let dir = Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora");
+    assert!(inside_dir(Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora\Hora.exe"), dir));
+    // тот самый случай: в автозапуске путь записан другим регистром
+    assert!(inside_dir(Path::new(r"c:\users\me\appdata\local\programs\hora\hora.exe"), dir));
+    assert!(inside_dir(Path::new(r"C:\USERS\ME\APPDATA\LOCAL\PROGRAMS\HORA\HORA.EXE"), dir));
+    assert!(
+        inside_dir(Path::new(r"D:\Программы\HORA\Hora.exe"), Path::new(r"d:\ПРОГРАММЫ\hora")),
+        "кириллица"
+    );
+    assert!(
+        inside_dir(Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora\bin\Hora.exe"), dir),
+        "глубже"
+    );
+    assert!(
+        inside_dir(Path::new(r"C:\Hora\Hora.exe"), Path::new(r"C:\Hora\")),
+        "черта на конце папки"
+    );
+    assert!(inside_dir(Path::new("C:/Hora/Hora.exe"), Path::new(r"C:\Hora")), "прямые черты");
+    // соседняя папка с похожим началом имени — чужая (переносная копия рядом)
+    assert!(!inside_dir(Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora2\Hora.exe"), dir));
+    assert!(!inside_dir(Path::new(r"C:\Users\Me\AppData\Local\Programs\Hora.exe"), dir));
+    assert!(
+        !inside_dir(Path::new(r"D:\Users\Me\AppData\Local\Programs\Hora\Hora.exe"), dir),
+        "другой диск"
+    );
+    assert!(!inside_dir(Path::new(r"C:\Users\Me"), dir), "путь короче папки");
+    assert!(!inside_dir(Path::new(""), dir));
+    assert!(
+        !inside_dir(Path::new(r"C:\Hora\Hora.exe"), Path::new("")),
+        "пустая папка ничего не содержит"
+    );
+    // вместе с разбором значения из реестра: кавычки, параметры и другой регистр
+    let target = run_value_exe(r#""c:\users\me\appdata\local\programs\hora\Hora.exe" --tray"#);
+    assert!(inside_dir(&target, dir));
+    assert!(!inside_dir(&run_value_exe(r#""D:\Portable\Hora\Hora.exe""#), dir));
 }

@@ -1,11 +1,9 @@
 // Главное окно программы (невидимое): сюда приходят щелчки по значку в трее, горячие клавиши, таймеры,
 // результаты фоновых потоков и системные события. Каждому виду сообщений — свой небольшой обработчик.
 mod deferred;
-mod desktop;
 mod startup;
 mod timers;
 
-pub(crate) use desktop::{watch_desktop, MAIN_HWND};
 pub(crate) use startup::run;
 
 use crate::app::{tray_icon, with_app, App, CheckResult, DownloadResult, Hotkey, MonWalls, WeatherParcel, CRASH_BALLOON};
@@ -15,7 +13,7 @@ use crate::msg::*;
 use crate::pending::Pending;
 use crate::util::{log, wide};
 use crate::{crash, live, ui, util, wallpaper};
-use deferred::{Deferred, Flush, Leftover, Step, WaitingCommands, WaitingPress};
+use deferred::{Deferred, Flush, Leftover, Redo, Redos, Step, WaitingCommands, WaitingPress};
 use std::ffi::OsStr;
 use std::sync::atomic::Ordering::Relaxed;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -63,6 +61,8 @@ static HOTKEY_WAITING: WaitingPress = WaitingPress::new();
 static MENU_WAITING: WaitingPress = WaitingPress::new();
 /// Команды меню (из трея и из окна настроек), выбранные при занятом состоянии.
 static COMMANDS_WAITING: WaitingCommands = WaitingCommands::new();
+/// Что ждёт повтора по таймеру T_RETRY (см. later).
+static REDO: Redos = Redos::new();
 /// Номер сообщения «Explorer перезапустился» (TaskbarCreated). Хранится отдельно от состояния программы:
 /// узнавать это сообщение нужно и тогда, когда состояние занято, — иначе значок не вернулся бы в трей.
 pub(crate) static TASKBAR_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -117,13 +117,15 @@ fn close_window(hwnd: HWND) {
     unsafe { DestroyWindow(hwnd) };
 }
 
-/// Главное окно программы (его номер запоминается при запуске — раньше, чем появляется состояние).
-fn main_window() -> HWND {
-    MAIN_HWND.load(Relaxed) as HWND
+/// Состояние программы занято — сделать `what` чуть позже (по общему таймеру T_RETRY, через RETRY_MS).
+fn later(hwnd: HWND, what: Redo) {
+    if REDO.add(what) {
+        set_timer(hwnd, T_RETRY, RETRY_MS);
+    }
 }
 
 /// Выйти из программы: закрыть главное окно. Команды, ждавшие свободного состояния, уже не нужны.
-pub(crate) fn quit() {
+fn quit() {
     COMMANDS_WAITING.clear();
     close_window(main_window());
 }
@@ -131,7 +133,7 @@ pub(crate) fn quit() {
 /// Выполнить команду меню — из трея или из окна настроек. Some — выполнена; в ответе то, что осталось
 /// сделать, когда состояние уже отпущено (см. finish_command). None — состояние программы занято:
 /// команда запомнена, главное окно выполнит её чуть позже само (и само откроет файл или закроет программу).
-pub(crate) fn run_command(cmd: Command) -> Option<After> {
+fn run_command(cmd: Command) -> Option<After> {
     // если что-то уже ждёт, новая команда встаёт следом: порядок нажатий не меняем
     if COMMANDS_WAITING.is_empty() {
         if let Some(after) = with_app(|a| on_menu(a, cmd)) {
@@ -139,7 +141,7 @@ pub(crate) fn run_command(cmd: Command) -> Option<After> {
         }
     }
     COMMANDS_WAITING.push(cmd);
-    set_timer(main_window(), T_CMD_RETRY, RETRY_MS);
+    later(main_window(), Redo::Commands);
     None
 }
 
@@ -154,9 +156,21 @@ fn finish_command(hwnd: HWND, after: After) {
     }
 }
 
-/// T_CMD_RETRY: ещё раз попробовать выполнить команды меню, выбранные при занятом состоянии.
+/// Окно настроек просит выполнить команду (кнопка, переключатель, выбор из списка) — тем же путём,
+/// что и пункт меню в трее. Окно настроек не зовёт главное окно напрямую, а присылает сообщение:
+/// так у окна настроек нет зависимости от главного окна.
+fn on_ui_command(hwnd: HWND, id: WPARAM) {
+    let Some(cmd) = Command::from_id(id) else { return };
+    // None — состояние занято: команда встала в очередь, её доделает retry_commands
+    if let Some(after) = run_command(cmd) {
+        finish_command(hwnd, after);
+        // окно настроек показывает результат (finish_command мог и закрыть программу — тогда окна уже нет)
+        ui::command_done(cmd);
+    }
+}
+
+/// Повтор (Redo::Commands): ещё раз попробовать выполнить команды меню, выбранные при занятом состоянии.
 pub(super) fn retry_commands(hwnd: HWND) {
-    kill_timer(hwnd, T_CMD_RETRY);
     let result = COMMANDS_WAITING.flush(|cmd| match with_app(|a| on_menu(a, cmd)) {
         Some(after) => {
             finish_command(hwnd, after);
@@ -168,7 +182,7 @@ pub(super) fn retry_commands(hwnd: HWND) {
     });
     match result {
         Flush::Done => {}
-        Flush::Again => set_timer(hwnd, T_CMD_RETRY, RETRY_MS),
+        Flush::Again => later(hwnd, Redo::Commands),
         Flush::GaveUp(n) => log(&format!(
             "команды меню не выполнены ({n}): программа была занята дольше двух секунд"
         )),
@@ -176,13 +190,13 @@ pub(super) fn retry_commands(hwnd: HWND) {
 }
 
 /// Общий приём для результатов фоновых потоков: посылку из сообщения — в ячейку, а из ячейки — обработчику,
-/// если состояние программы свободно. Если занято — результат остаётся в ячейке, а таймер `retry` через 200 мс
+/// если состояние программы свободно. Если занято — результат остаётся в ячейке, а повтор `retry` через 200 мс
 /// пришлёт это же сообщение ещё раз (уже без посылки). Возвращает ответ обработчика, если он отработал.
 fn deliver<P: 'static, T, R>(
     hwnd: HWND,
     lp: LPARAM,
     cell: &Pending<T>,
-    retry: usize,
+    retry: Redo,
     wrap: impl FnOnce(P) -> T,
     handle: impl FnOnce(&mut App, T) -> R,
 ) -> Option<R> {
@@ -192,7 +206,7 @@ fn deliver<P: 'static, T, R>(
     match with_app(|a| cell.take().map(|v| handle(a, v))) {
         Some(done) => done,
         None => {
-            set_timer(hwnd, retry, RETRY_MS);
+            later(hwnd, retry);
             None
         }
     }
@@ -205,13 +219,11 @@ fn system_event(hwnd: HWND, events: u32) {
     flush_deferred(hwnd);
 }
 
-/// Выполнить накопленные системные события, если состояние свободно; иначе — повтор по таймеру T_SYS_RETRY.
+/// Выполнить накопленные системные события, если состояние свободно; иначе — повтор (Redo::Events).
 pub(super) fn flush_deferred(hwnd: HWND) {
     let again = DEFERRED.flush(|todo| with_app(|a| run_steps(a, hwnd, &deferred::steps(todo))).is_some());
     if again {
-        set_timer(hwnd, T_SYS_RETRY, RETRY_MS);
-    } else {
-        kill_timer(hwnd, T_SYS_RETRY);
+        later(hwnd, Redo::Events);
     }
 }
 
@@ -248,13 +260,13 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 hwnd,
                 lp,
                 &UPD_CHECKED,
-                T_UPD_RETRY,
+                Redo::Updates,
                 |result: CheckResult| CheckedParcel { manual: wp != 0, result },
                 |a, c| a.update_checked(c.manual, c.result),
             );
         }
         WM_UPDATE_READY => {
-            if deliver(hwnd, lp, &UPD_READY, T_UPD_RETRY, |r: DownloadResult| r, |a, r| a.update_ready(r)) == Some(true) {
+            if deliver(hwnd, lp, &UPD_READY, Redo::Updates, |r: DownloadResult| r, |a, r| a.update_ready(r)) == Some(true) {
                 close_window(hwnd); // закрываемся — новая версия встанет на место и запустится
             }
         }
@@ -264,7 +276,7 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 hwnd,
                 lp,
                 &WP_PENDING,
-                T_WP_RETRY,
+                Redo::Wallpaper,
                 |outcome: wallpaper::Outcome| ChangeParcel {
                     ticket: wp as u32,
                     outcome,
@@ -278,7 +290,7 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 hwnd,
                 lp,
                 &WEATHER_PENDING,
-                T_WEATHER_RETRY,
+                Redo::Weather,
                 |r: WeatherParcel| r,
                 |a, w| a.weather_done(w.lat, w.lon, w.result),
             );
@@ -286,6 +298,12 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         // процесс живых обоев прислал новости: показать или убрать слои поверх окон часов
         live::WM_LIVE => on_live(hwnd),
         WM_OPEN_UI => ui::open(),
+        WM_UI_NEWS => match UiNews::from_wp(wp) {
+            Some(UiNews::Refresh) => ui::refresh(),
+            Some(UiNews::BgChanged) => ui::bg_changed(),
+            None => {}
+        },
+        WM_UI_COMMAND => on_ui_command(hwnd, wp),
         WM_BG_DONE => on_bg_done(hwnd, wp, lp),
         WM_DISPLAYCHANGE | WM_DPICHANGED => on_display_change(hwnd),
         // перевели часы — показать новое время сразу, не дожидаясь следующей минуты
@@ -342,7 +360,7 @@ fn on_tray(hwnd: HWND, what: u32) {
 /// Раньше при занятом состоянии меню просто не открывалось — будто по значку не щёлкали.
 fn open_tray_menu(hwnd: HWND, attempt: u32) {
     // эта попытка заменяет ту, что ждала (если была): два меню сразу не открываем
-    kill_timer(hwnd, T_MENU_RETRY);
+    REDO.forget(Redo::Menu);
     MENU_WAITING.take();
     match show_menu(hwnd) {
         MenuPick::Command(cmd) => {
@@ -353,7 +371,7 @@ fn open_tray_menu(hwnd: HWND, attempt: u32) {
         MenuPick::Nothing => {}
         // состояние занято — щелчок не теряем: попробуем через мгновение (но не дольше пары секунд)
         MenuPick::Busy if MENU_WAITING.keep(MENU_PRESS, attempt) => {
-            set_timer(hwnd, T_MENU_RETRY, RETRY_MS);
+            later(hwnd, Redo::Menu);
             return;
         }
         MenuPick::Busy => log("меню значка не открыто: программа была занята дольше двух секунд"),
@@ -365,9 +383,8 @@ fn open_tray_menu(hwnd: HWND, attempt: u32) {
 /// Условный номер «нажатия» для щелчка по значку (у горячих клавиш номера свои; 0 значит «никто не ждёт»).
 const MENU_PRESS: i32 = 1;
 
-/// T_MENU_RETRY: ещё раз попробовать открыть меню значка.
+/// Повтор (Redo::Menu): ещё раз попробовать открыть меню значка.
 pub(super) fn retry_menu(hwnd: HWND) {
-    kill_timer(hwnd, T_MENU_RETRY);
     if let Some((_, attempt)) = MENU_WAITING.take() {
         open_tray_menu(hwnd, attempt);
     }
@@ -405,14 +422,13 @@ fn on_hotkey(hwnd: HWND, id: i32, attempt: u32) {
             ui::refresh();
         }
         // состояние занято — нажатие не теряем: попробуем через мгновение (но не дольше пары секунд)
-        None if HOTKEY_WAITING.keep(id, attempt) => set_timer(hwnd, T_HOTKEY_RETRY, RETRY_MS),
+        None if HOTKEY_WAITING.keep(id, attempt) => later(hwnd, Redo::Hotkey),
         None => log("горячая клавиша не выполнена: программа была занята дольше двух секунд"),
     }
 }
 
-/// T_HOTKEY_RETRY: ещё раз попробовать выполнить горячую клавишу, нажатую при занятом состоянии.
+/// Повтор (Redo::Hotkey): ещё раз попробовать выполнить горячую клавишу, нажатую при занятом состоянии.
 pub(super) fn retry_hotkey(hwnd: HWND) {
-    kill_timer(hwnd, T_HOTKEY_RETRY);
     if let Some((id, attempt)) = HOTKEY_WAITING.take() {
         on_hotkey(hwnd, id, attempt);
     }
@@ -420,7 +436,7 @@ pub(super) fn retry_hotkey(hwnd: HWND) {
 
 /// Фоновый поток узнал у Windows, какие обои на каком мониторе.
 fn on_mon_walls(hwnd: HWND, lp: LPARAM) {
-    let done = deliver(hwnd, lp, &MON_PENDING, T_MON_RETRY, |w: MonWalls| w, |a, w| a.set_mon_walls(w));
+    let done = deliver(hwnd, lp, &MON_PENDING, Redo::MonWalls, |w: MonWalls| w, |a, w| a.set_mon_walls(w));
     if done.is_some() {
         ui::refresh();
     }
@@ -430,7 +446,7 @@ fn on_mon_walls(hwnd: HWND, lp: LPARAM) {
 fn on_live(hwnd: HWND) {
     let done = with_app(|a| a.pump_live());
     if done.is_none() {
-        set_timer(hwnd, T_LIVE_RETRY, RETRY_MS);
+        later(hwnd, Redo::Live);
     }
 }
 
@@ -447,7 +463,7 @@ fn on_bg_done(hwnd: HWND, mask: usize, force: LPARAM) {
         BG_PENDING.fetch_and(!mask, Relaxed);
         BG_FORCE.store(false, Relaxed);
     } else {
-        set_timer(hwnd, T_BG_RETRY, RETRY_MS);
+        later(hwnd, Redo::Background);
     }
 }
 

@@ -1,5 +1,6 @@
 // Таймеры главного окна (сообщение WM_TIMER): что делать, когда сработал каждый из них.
-use super::{flush_deferred, retry_commands, retry_hotkey, retry_menu, UPD_CHECKED, UPD_READY};
+use super::deferred::Redo;
+use super::{flush_deferred, retry_commands, retry_hotkey, retry_menu, REDO, UPD_CHECKED, UPD_READY};
 use crate::app::with_app;
 use crate::msg::*;
 use crate::{live, ui, util};
@@ -7,13 +8,8 @@ use windows_sys::Win32::Foundation::HWND;
 
 /// Сработал таймер с номером id.
 pub(super) fn on_timer(hwnd: HWND, id: usize) {
-    // эти повторы сами берут состояние программы (и сами назначают следующий повтор, если оно занято)
-    match id {
-        T_SYS_RETRY => return flush_deferred(hwnd),
-        T_HOTKEY_RETRY => return retry_hotkey(hwnd),
-        T_CMD_RETRY => return retry_commands(hwnd),
-        T_MENU_RETRY => return retry_menu(hwnd),
-        _ => {}
+    if id == T_RETRY {
+        return on_retry(hwnd);
     }
     let done = with_app(|a| match id {
         T_CLOCK => {
@@ -21,10 +17,8 @@ pub(super) fn on_timer(hwnd: HWND, id: usize) {
             a.check_schedule();
         }
         T_WALL => a.wall_due(),
-        T_WP_RETRY => post_again(hwnd, id, WM_WP_DONE),
         T_UNCOVER => a.uncover(),
         T_RECHANGE => a.rechange(),
-        T_UPD_RETRY => retry_updates(hwnd),
         T_ZFIX => {
             kill_timer(hwnd, T_ZFIX);
             a.clock.fix_z();
@@ -36,9 +30,7 @@ pub(super) fn on_timer(hwnd: HWND, id: usize) {
                 set_timer(hwnd, T_UPDATE, 24 * 3600 * 1000); // и дальше раз в сутки
             }
         }
-        T_LIVE_RETRY => post_again(hwnd, id, live::WM_LIVE),
         T_AFTER_WP => a.after_wallpaper(),
-        T_MON_RETRY => post_again(hwnd, id, WM_MON_WALLS),
         T_WALL_WATCH => a.wall_watch(),
         T_RELOAD => {
             kill_timer(hwnd, T_RELOAD);
@@ -52,8 +44,6 @@ pub(super) fn on_timer(hwnd: HWND, id: usize) {
             kill_timer(hwnd, T_WEATHER);
             a.start_weather();
         }
-        T_WEATHER_RETRY => post_again(hwnd, id, WM_WEATHER_DONE),
-        T_BG_RETRY => post_again(hwnd, id, WM_BG_DONE),
         T_TRIM => {
             kill_timer(hwnd, T_TRIM);
             // При открытом окне настроек память не трогаем: оно тут же подняло бы её обратно
@@ -75,17 +65,31 @@ fn trim_allowed(settings_open: bool) -> bool {
     !settings_open
 }
 
-/// Таймер-повтор: остановить его и ещё раз прислать окну сообщение, которое не удалось обработать
-/// (без посылки — результат уже лежит в ячейке или в счётчиках).
-fn post_again(hwnd: HWND, timer: usize, msg: u32) {
-    kill_timer(hwnd, timer);
-    post(hwnd, msg, 0, 0);
+/// T_RETRY: ещё раз попробовать всё, что не удалось из-за занятого состояния программы.
+/// Каждый повтор сам берёт состояние; если оно всё ещё занято, он снова отметит себя (и заведёт
+/// таймер). Результаты фоновых потоков повторяются так: окну ещё раз приходит то же сообщение
+/// без посылки — сам результат уже лежит в ячейке (или в счётчиках).
+fn on_retry(hwnd: HWND) {
+    kill_timer(hwnd, T_RETRY);
+    for what in REDO.take() {
+        match what {
+            Redo::Events => flush_deferred(hwnd),
+            Redo::Hotkey => retry_hotkey(hwnd),
+            Redo::Commands => retry_commands(hwnd),
+            Redo::Menu => retry_menu(hwnd),
+            Redo::Wallpaper => drop(post(hwnd, WM_WP_DONE, 0, 0)),
+            Redo::Weather => drop(post(hwnd, WM_WEATHER_DONE, 0, 0)),
+            Redo::Background => drop(post(hwnd, WM_BG_DONE, 0, 0)),
+            Redo::Live => drop(post(hwnd, live::WM_LIVE, 0, 0)),
+            Redo::MonWalls => drop(post(hwnd, WM_MON_WALLS, 0, 0)),
+            Redo::Updates => retry_updates(hwnd),
+        }
+    }
 }
 
-/// T_UPD_RETRY: результат проверки или скачивания обновления не удалось обработать — ещё раз.
+/// Повтор (Redo::Updates): результат проверки или скачивания обновления не удалось обработать — ещё раз.
 fn retry_updates(hwnd: HWND) {
-    kill_timer(hwnd, T_UPD_RETRY);
-    // таймер общий для двух результатов — повторяем только тот, что действительно ждёт
+    // отметка общая для двух результатов — повторяем только тот, что действительно ждёт
     if UPD_CHECKED.is_waiting() {
         post(hwnd, WM_UPDATE_CHECKED, 0, 0);
     }

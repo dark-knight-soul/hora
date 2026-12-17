@@ -13,11 +13,13 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod autostart;
 mod bg;
 mod cli;
 mod clock;
 mod config;
 mod crash;
+mod files;
 mod gdip;
 mod http;
 mod i18n;

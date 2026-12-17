@@ -4,7 +4,8 @@ use super::labels::{
     ANIMS, ANIM_SPEEDS, BACKDROPS, CLOCK_MONS, COLORS, FAV_MIXES, FONTS, FONTS2, INTERVALS, LANGS, LIVE_EFFECTS, LIVE_MODES,
 };
 use super::labels::{OPACITIES, POSITIONS, SCALES, SOURCES, STYLES, UI_LANGS, WALL_MODES};
-use crate::app::{autostart_enabled, with_app, App};
+use crate::app::{with_app, App};
+use crate::autostart::autostart_enabled;
 use crate::config::{self, Config, LiveMode, Position, Style};
 use crate::i18n::tr;
 use crate::util::wide;

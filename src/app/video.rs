@@ -2,8 +2,9 @@
 use super::App;
 use crate::config::{LiveEffect, LiveMode, VideoSource, WallMode};
 use crate::i18n::tr;
+use crate::msg::{tell_ui, UiNews};
 use crate::util::log;
-use crate::{i18n, live, ui, util};
+use crate::{i18n, live, util};
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::HWND;
 
@@ -199,7 +200,7 @@ impl App {
             // следующий круг всё равно назначаем — вдруг видео появятся
             self.walls.last_change = util::now_unix();
             self.schedule_wallpaper();
-            ui::refresh();
+            tell_ui(UiNews::Refresh);
             return;
         }
         let cur = PathBuf::from(self.cfg.video.trim());

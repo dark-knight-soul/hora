@@ -141,7 +141,7 @@ impl Clock {
         // Кэш размытых обоев держим, только когда он окупается: часы обновляются каждую секунду
         // или открыто окно настроек (там щелчки часто перерисовывают часы). Иначе — память дороже.
         let slot = (mon_idx, weather.is_some());
-        let keep = plate.is_some() && (cfg.every_second() || crate::ui::is_open());
+        let keep = plate.is_some() && (cfg.every_second() || settings_window_open());
         let cache = self.blur_slot(slot, keep, &file);
         // координаты слоя — внутри монитора (как и файл фона)
         Some(make_layer(&fr, x - mon.left, y - mon.top, plate.as_ref(), &reader, cache))
@@ -320,6 +320,22 @@ impl Clock {
             }
         }
     }
+}
+
+thread_local! {
+    /// Открыто ли сейчас окно настроек (тогда кэш размытых обоев окупается — см. выше). Окно
+    /// настроек само сообщает об этом через set_settings_window_open: так часам не нужно знать
+    /// про окно настроек. Оба окна и часы живут в одном (главном) потоке.
+    static SETTINGS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Окно настроек открылось (true) или закрылось (false).
+pub(crate) fn set_settings_window_open(open: bool) {
+    SETTINGS_OPEN.with(|c| c.set(open));
+}
+
+fn settings_window_open() -> bool {
+    SETTINGS_OPEN.with(|c| c.get())
 }
 
 #[cfg(test)]

@@ -10,14 +10,6 @@ use std::sync::OnceLock;
 /// 0 — ещё не выбран (берём язык Windows), 1 — русский, 2 — английский.
 static LANG: AtomicU8 = AtomicU8::new(0);
 
-/// Windows на русском или на языке, где русский обычно понятнее английского.
-pub fn system_ru() -> bool {
-    // SAFETY: функция без параметров, только возвращает число — язык интерфейса Windows.
-    let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3FF;
-    // ru, uk, be, kk, uz, ky, tg, hy, az, ka
-    matches!(id, 0x19 | 0x22 | 0x23 | 0x3F | 0x43 | 0x40 | 0x28 | 0x2B | 0x2C | 0x37)
-}
-
 /// Выбрать язык интерфейса по настройке (auto | ru | en).
 pub fn set_lang(setting: UiLang) {
     let v = match setting {
@@ -32,7 +24,7 @@ pub fn set_lang(setting: UiLang) {
                 Some(UiLang::Ru) => 1,
                 Some(UiLang::En) => 2,
                 Some(UiLang::Auto) | None => {
-                    if system_ru() {
+                    if crate::util::system_ru() {
                         1
                     } else {
                         2

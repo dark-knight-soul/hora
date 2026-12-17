@@ -134,16 +134,18 @@ Releases are signed with an ECDSA P-256 key (`tools/new-signing-key.ps1` — onc
 |---|---|
 | `src/main.rs` | module list and startup; the rest of the program lives in folders |
 | `src/cli.rs` | command line and service modes (install, update, windowless checks) |
-| `src/app/` | program state and actions on it by topic: wallpapers, favorites, weather, updates, hotkeys, autostart, tray |
+| `src/app/` | program state and actions on it by topic: wallpapers, favorites, weather, updates, hotkeys, tray, desktop watching |
 | `src/menu/` | tray menu: item numbers, label lists, building the menu and running commands |
-| `src/winproc/` | main window: startup, message loop, timers, desktop watching |
+| `src/winproc/` | main window: startup, message loop, timers; whatever arrived while the program was busy is retried by a single timer |
+| `src/msg.rs`, `src/pending.rs` | message and timer numbers of the main window; through messages the program state and the settings window talk without referring to each other |
 | `src/ui.rs`, `src/ui/` | settings window: drawn by hand (GDI+ for shapes, GDI ClearType for text), smooth scrolling and animations in sync with the display; one file per page |
 | `src/gdip.rs` | loading GDI+ on demand (from System32 only) |
 | `src/clock.rs`, `src/clock/` | clock and weather: styles, alpha-blended rendering and embedding into the desktop (on Windows 11 24H2 — under the icons inside Progman) |
 | `src/bg.rs` | a copy of the wallpaper sized to the screen — the clock window paints the wallpaper under itself |
 | `src/wallpaper.rs` | picking, downloading and setting wallpapers, favorites and the blacklist |
 | `src/live.rs`, `src/live/` | live wallpapers: Direct3D 11, Direct2D, DirectComposition and Media Foundation in a separate process; frames are shared through composition surfaces |
-| `src/setup.rs`, `src/update.rs` | installer and uninstaller without third-party tools (the same exe named `HoraSetup.exe`); updates with signature verification |
+| `src/setup.rs`, `src/update.rs`, `src/files.rs` | installer and uninstaller without third-party tools (the same exe named `HoraSetup.exe`); updates with signature verification; reading a file "under a lock" and replacing it without ever leaving a half-written file |
+| `src/autostart.rs` | the autostart registry entry — for the running program and for the installer |
 | `src/weather.rs`, `src/http.rs`, `src/json.rs` | weather (Open-Meteo), downloads via the built-in WinHTTP with the system proxy, and the shared parser of server replies (JSON) |
 | `src/config.rs`, `src/i18n.rs`, `src/util.rs`, `src/crash.rs` | settings (config.ini), translations, shared helpers and the log, crash report |
 | `build.rs` | manifest and icon — drawn in code, no external tools |

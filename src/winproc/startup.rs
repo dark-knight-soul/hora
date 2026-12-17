@@ -1,8 +1,10 @@
 // Запуск самой программы: проверка «только одна копия», главное окно, состояние и цикл сообщений.
-use super::{finish_shutdown, main_proc, MAIN_HWND, TASKBAR_MSG};
-use crate::app::{autostart_enabled, install_app, migrate_autostart, set_autostart, with_app, App, APP_NAME, CRASH_BALLOON};
+use super::{finish_shutdown, main_proc, TASKBAR_MSG};
+use crate::app::{install_app, with_app, App, CRASH_BALLOON};
+use crate::autostart::{autostart_enabled, migrate_autostart, set_autostart, APP_NAME};
 use crate::config::Config;
 use crate::i18n::tr;
+use crate::msg::MAIN_HWND;
 use crate::msg::{post, set_timer, T_RELOAD, T_TRIM, T_UPDATE, WM_OPEN_UI};
 use crate::util::{log, wide, wide_os};
 use crate::{bg, clock, crash, i18n, setup, update};

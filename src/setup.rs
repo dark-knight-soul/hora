@@ -12,8 +12,8 @@
 //   HoraSetup.exe --silent --all-users   — для всех (нужны права администратора);
 //   Hora.exe --uninstall --silent        — удалить (настройки пользователя остаются).
 
+use crate::files::{lock_file, put_in_place, read_locked, Retry};
 use crate::i18n::tr;
-use crate::update::{lock_file, put_in_place, read_locked, Retry};
 use crate::util::{log, wide};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::*;
@@ -25,7 +25,10 @@ const TITLE: &str = "Установка Hora";
 /// Заголовок окон удаления: у них своя надпись, а не «Установка».
 const TITLE_UNINSTALL: &str = "Удаление Hora";
 const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Hora";
-use crate::app::RUN_KEY;
+#[cfg(test)]
+use crate::autostart::run_value_exe;
+use crate::autostart::{run_target, RUN_KEY};
+use crate::util::same_path;
 const ID_ME: i32 = 101;
 const ID_ALL: i32 = 102;
 
@@ -830,59 +833,6 @@ fn delete_command(sys: &Path, dir: &Path) -> std::process::Command {
     c
 }
 
-/// Куда ведёт запись автозапуска (путь к exe без кавычек).
-pub(crate) fn run_target(name: &str) -> Option<PathBuf> {
-    let (key, name) = (wide(RUN_KEY), wide(name));
-    let (flags, none) = (RRF_RT_REG_SZ, std::ptr::null_mut());
-    // SAFETY: key и name — наши строки с нулём на конце. Первый вызов только спрашивает размер
-    // значения в байтах (буфер не задан). Во втором передаём свой буфер не меньше этого размера
-    // (size / 2 + 1 чисел по два байта) и сам размер в size — больше Windows не запишет; если
-    // значение за это время выросло, вернётся ошибка, а не запись за край буфера.
-    unsafe {
-        let mut size: u32 = 0;
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            flags,
-            none,
-            std::ptr::null_mut(),
-            &mut size,
-        ) != 0
-            || size == 0
-        {
-            return None;
-        }
-        let mut buf = vec![0u16; size as usize / 2 + 1];
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            flags,
-            none,
-            buf.as_mut_ptr() as *mut _,
-            &mut size,
-        ) != 0
-        {
-            return None;
-        }
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(run_value_exe(&String::from_utf16_lossy(&buf[..n])))
-    }
-}
-
-/// Путь к программе из строки автозапуска. В реестре лежит командная строка: путь в кавычках и,
-/// возможно, параметры после них. Без кавычек берём строку целиком: в пути бывают пробелы
-/// («Program Files»), и угадывать, где он кончился, нельзя.
-fn run_value_exe(value: &str) -> PathBuf {
-    let v = value.trim();
-    let exe = match v.strip_prefix('"') {
-        Some(rest) => rest.split('"').next().unwrap_or(rest),
-        None => v.trim_end_matches('"'),
-    };
-    PathBuf::from(exe.trim())
-}
-
 /// Файл лежит в этой папке (или глубже)? Как и same_path — без учёта регистра букв: для Windows
 /// «C:\Programs\Hora» и «c:\programs\hora» — одна папка, а в автозапуске путь мог быть записан
 /// как угодно. Сравниваем по частям пути, поэтому «Hora2» не считается папкой «Hora».
@@ -897,12 +847,6 @@ fn inside_dir(file: &Path, dir: &Path) -> bool {
         }
     }
     any // пустая «папка» ничего не содержит
-}
-
-/// Один и тот же путь? Без учёта регистра букв и обратной черты на конце.
-pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    norm(a) == norm(b)
 }
 
 // Тесты лежат отдельно — в src/setup/tests.rs.

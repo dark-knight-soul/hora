@@ -1,6 +1,7 @@
 // Номера сообщений главного окна и его таймеров, а ещё короткие безопасные обёртки над таймерами
 // и отправкой сообщений — чтобы в остальном коде не повторять один и тот же unsafe.
 use crate::util;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_APP};
 
@@ -13,6 +14,8 @@ pub(crate) const WM_WEATHER_DONE: u32 = WM_APP + 5; // погода загруж
 pub(crate) const WM_UPDATE_CHECKED: u32 = WM_APP + 6; // проверка обновлений закончилась
 pub(crate) const WM_UPDATE_READY: u32 = WM_APP + 7; // обновление скачано и проверено (или ошибка)
 pub(crate) const WM_MON_WALLS: u32 = WM_APP + 8; // фоновый поток узнал у Windows, какие обои на каком мониторе
+pub(crate) const WM_UI_NEWS: u32 = WM_APP + 9; // окну настроек есть новости (wParam — UiNews), см. tell_ui
+pub(crate) const WM_UI_COMMAND: u32 = WM_APP + 10; // окно настроек просит выполнить команду меню (wParam — её номер)
 
 // ---- таймеры главного окна ----
 pub(crate) const T_CLOCK: usize = 1; // следующая перерисовка часов
@@ -20,23 +23,54 @@ pub(crate) const T_WALL: usize = 2; // пора менять обои
 pub(crate) const T_RELOAD: usize = 3; // config.ini изменился — перечитать
 pub(crate) const T_TRIM: usize = 4; // вернуть системе лишнюю память
 pub(crate) const T_BG: usize = 5; // собрать фон под часами
-pub(crate) const T_BG_RETRY: usize = 6; // готовый фон не приняли (состояние было занято) — ещё раз
+pub(crate) const T_RETRY: usize = 6; // повторить то, что не удалось из-за занятого состояния программы (winproc::deferred::Redo)
 pub(crate) const T_WEATHER: usize = 7; // пора обновить погоду
-pub(crate) const T_WEATHER_RETRY: usize = 8; // загруженная погода ждёт свободного состояния
-pub(crate) const T_WP_RETRY: usize = 9; // результат смены обоев ждёт свободного состояния
-pub(crate) const T_SYS_RETRY: usize = 10; // системное событие пришло, когда программа была занята
 pub(crate) const T_ZFIX: usize = 11; // вернуть часы под иконки, если Explorer положил поверх свой слой
 pub(crate) const T_AFTER_WP: usize = 12; // повторная проверка часов после смены обоев
-pub(crate) const T_LIVE_RETRY: usize = 13; // новости живых обоев не разобраны (состояние было занято) — ещё раз
 pub(crate) const T_UPDATE: usize = 14; // проверка обновлений (через полминуты после запуска, потом раз в сутки)
-pub(crate) const T_UPD_RETRY: usize = 15; // результат проверки/скачивания обновления ждёт свободного состояния
 pub(crate) const T_RECHANGE: usize = 16; // категории меняют щелчками подряд — подбираем, когда щёлкать перестали
 pub(crate) const T_UNCOVER: usize = 17; // обои сменились за закрытым столом — ждём, когда его снова будет видно
-pub(crate) const T_MON_RETRY: usize = 18; // снимок «какие обои на каком мониторе» ждёт свободного состояния
-pub(crate) const T_HOTKEY_RETRY: usize = 19; // горячую клавишу нажали, когда программа была занята, — выполнить чуть позже
 pub(crate) const T_WALL_WATCH: usize = 20; // сторож подбора обоев: не ответил за срок давности — считаем зависшим
-pub(crate) const T_CMD_RETRY: usize = 21; // команду меню выбрали, когда программа была занята, — выполнить чуть позже
-pub(crate) const T_MENU_RETRY: usize = 22; // меню значка просили открыть, когда программа была занята, — открыть чуть позже
+
+/// Главное окно программы (невидимое). Его номер запоминается при запуске (winproc::startup) —
+/// раньше, чем появляется состояние программы; 0 — окна ещё (или уже) нет.
+pub(crate) static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Главное окно программы (null, если его ещё нет).
+pub(crate) fn main_window() -> HWND {
+    MAIN_HWND.load(Relaxed) as HWND
+}
+
+/// Что окну настроек надо узнать от остальной программы (сообщение WM_UI_NEWS главному окну).
+/// Состояние программы не зовёт окно настроек напрямую: оно сообщает главному окну, а то —
+/// окну настроек. Так состояние не зависит от окна, а окно перерисовывается, когда состояние
+/// уже отпущено.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum UiNews {
+    /// Данные поменялись — перерисовать окно.
+    Refresh = 0,
+    /// Обои или фон поменялись — миниатюры и превью построить заново.
+    BgChanged = 1,
+}
+
+impl UiNews {
+    /// Новость из wParam сообщения WM_UI_NEWS (чужое число — None).
+    pub(crate) fn from_wp(wp: WPARAM) -> Option<UiNews> {
+        match wp {
+            0 => Some(UiNews::Refresh),
+            1 => Some(UiNews::BgChanged),
+            _ => None,
+        }
+    }
+}
+
+/// Сообщить окну настроек новость (через главное окно). Окна ещё нет — сообщать некому.
+pub(crate) fn tell_ui(news: UiNews) {
+    let main = main_window();
+    if !main.is_null() {
+        post(main, WM_UI_NEWS, news as WPARAM, 0);
+    }
+}
 
 /// Через сколько миллисекунд повторять то, что не удалось сделать из-за занятого состояния программы.
 /// Состояние бывает занято доли секунды (пока выполняется другое действие с ним), поэтому повтор скорый.
@@ -86,23 +120,14 @@ mod tests {
             T_RELOAD,
             T_TRIM,
             T_BG,
-            T_BG_RETRY,
+            T_RETRY,
             T_WEATHER,
-            T_WEATHER_RETRY,
-            T_WP_RETRY,
-            T_SYS_RETRY,
             T_ZFIX,
             T_AFTER_WP,
-            T_LIVE_RETRY,
             T_UPDATE,
-            T_UPD_RETRY,
             T_RECHANGE,
             T_UNCOVER,
-            T_MON_RETRY,
-            T_HOTKEY_RETRY,
             T_WALL_WATCH,
-            T_CMD_RETRY,
-            T_MENU_RETRY,
         ];
         let mut seen = timers.to_vec();
         seen.sort_unstable();
@@ -119,6 +144,8 @@ mod tests {
             WM_UPDATE_CHECKED,
             WM_UPDATE_READY,
             WM_MON_WALLS,
+            WM_UI_NEWS,
+            WM_UI_COMMAND,
         ];
         let mut seen = messages.to_vec();
         seen.sort_unstable();
@@ -126,6 +153,15 @@ mod tests {
         assert_eq!(seen.len(), messages.len(), "номера сообщений повторяются");
         // свои сообщения — только в отведённом для программ диапазоне WM_APP..0xBFFF
         assert!(messages.iter().all(|m| (WM_APP + 1..=0xBFFF).contains(m)));
+    }
+
+    #[test]
+    fn ui_news_survive_the_message() {
+        for news in [UiNews::Refresh, UiNews::BgChanged] {
+            assert_eq!(UiNews::from_wp(news as WPARAM), Some(news));
+        }
+        assert_eq!(UiNews::from_wp(2), None);
+        assert_eq!(UiNews::from_wp(usize::MAX), None);
     }
 
     // Окна с таким описателем нет — отправка не удаётся, и посылка не остаётся в памяти навсегда:
