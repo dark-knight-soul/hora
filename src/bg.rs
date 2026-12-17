@@ -3,22 +3,36 @@
 // Поэтому окно часов непрозрачное и закрывает весь монитор: оно само рисует обои + часы.
 // Чтобы не держать картинку в памяти, обои один раз масштабируются под каждый монитор (как это делает Windows)
 // и сохраняются в файлы cache\bg-N.raw; при перерисовке читается только полоска под часами.
+//
+// Формат файла фона: 4 байта подписи «WCBG», ширина и высота (по 4 байта, младший байт первым),
+// дальше точки строками сверху вниз, по 4 байта на точку: синий, зелёный, красный, запасной.
+use crate::gdip::{self, G};
 use crate::util::{log, wide};
 use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::Registry::*;
 
 const MAGIC: &[u8; 4] = b"WCBG";
 const HEADER: u64 = 12;
 
 fn reg_str(key: &str, name: &str) -> Option<String> {
+    // SAFETY: RegGetValueW пишет в buf не больше `size` байт — это ровно размер буфера (1024 символа
+    // по 2 байта); строки с именами — UTF-16 с нулём на конце и живут до конца вызова.
     unsafe {
         let mut buf = vec![0u16; 1024];
         let mut size = (buf.len() * 2) as u32;
-        let r = RegGetValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut c_void, &mut size);
+        let r = RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+        );
         if r != 0 {
             return None;
         }
@@ -34,8 +48,33 @@ pub struct Source {
     pub color: u32, // 0x00BBGGRR
 }
 
+/// Способ раскладки обоев по записям реестра: `style` — значение WallpaperStyle (нет или не число —
+/// «заполнить», 10). «Плитка» хранится отдельно: это стиль 0 плюс TileWallpaper = 1, поэтому `tile`
+/// спрашиваем, только когда стиль 0.
+fn wallpaper_style(style: Option<&str>, tile: impl FnOnce() -> Option<String>) -> u32 {
+    let style: u32 = style.and_then(|s| s.trim().parse().ok()).unwrap_or(10);
+    if style == 0 && tile().map(|s| s.trim() == "1").unwrap_or(false) {
+        1
+    } else {
+        style
+    }
+}
+
+/// Цвет фона рабочего стола из строки реестра вида «R G B» → 0x00BBGGRR.
+/// Всё, что не похоже на три числа от 0 до 255, — чёрный.
+fn parse_color(s: &str) -> u32 {
+    let v: Vec<u32> = s.split_whitespace().filter_map(|x| x.parse::<u8>().ok()).map(u32::from).collect();
+    if v.len() == 3 {
+        v[0] | (v[1] << 8) | (v[2] << 16)
+    } else {
+        0
+    }
+}
+
 pub fn current_source() -> Source {
-    let mut path = reg_str("Control Panel\\Desktop", "WallPaper").map(PathBuf::from).filter(|p| p.is_file());
+    let mut path = reg_str("Control Panel\\Desktop", "WallPaper")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
     if path.is_none() {
         // Windows хранит копию текущих обоев здесь
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -45,20 +84,11 @@ pub fn current_source() -> Source {
             }
         }
     }
-    let mut style: u32 = reg_str("Control Panel\\Desktop", "WallpaperStyle").and_then(|s| s.trim().parse().ok()).unwrap_or(10);
-    if style == 0 && reg_str("Control Panel\\Desktop", "TileWallpaper").map(|s| s.trim() == "1").unwrap_or(false) {
-        style = 1;
-    }
-    let color = reg_str("Control Panel\\Colors", "Background")
-        .map(|s| {
-            let v: Vec<u32> = s.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-            if v.len() == 3 { v[0] | (v[1] << 8) | (v[2] << 16) } else { 0 }
-        })
-        .unwrap_or(0);
+    let desktop = "Control Panel\\Desktop";
+    let style = wallpaper_style(reg_str(desktop, "WallpaperStyle").as_deref(), || reg_str(desktop, "TileWallpaper"));
+    let color = reg_str("Control Panel\\Colors", "Background").map(|s| parse_color(&s)).unwrap_or(0);
     Source { path, style, color }
 }
-
-use windows_sys::Win32::Foundation::RECT;
 
 /// Файл фона для монитора с номером `i` (номер — в списке clock::monitors()).
 pub fn file_for(cache: &Path, i: usize) -> PathBuf {
@@ -70,11 +100,21 @@ pub fn prev_for(cache: &Path, i: usize) -> PathBuf {
     cache.join(format!("bg-{i}.prev.raw"))
 }
 
+/// Файл с ключом фона монитора (см. key_of).
+fn key_file(cache: &Path, i: usize) -> PathBuf {
+    cache.join(format!("bg-{i}.key"))
+}
+
 /// Ключ, по которому понятно, что фон уже собран под эти обои и этот монитор.
 fn key_of(path: &Option<PathBuf>, src: &Source, r: &RECT) -> String {
     let (p, m) = match path {
         Some(p) => {
-            let m = std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let m = std::fs::metadata(p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             (p.display().to_string(), m)
         }
         None => (String::new(), 0),
@@ -92,26 +132,36 @@ fn wallpapers_for(mons: &[RECT], src: &Source) -> Vec<Option<PathBuf>> {
     let list = dw.as_ref().map(|d| d.monitors()).unwrap_or_default();
     mons.iter()
         .map(|r| {
-            let own = list.iter().find(|(_, mr)| crate::util::same_rect(mr, r)).and_then(|(id, _)| dw.as_ref().and_then(|d| d.wallpaper_of(id)));
+            let own = list
+                .iter()
+                .find(|m| crate::util::same_rect(&m.rect, r))
+                .and_then(|m| dw.as_ref().and_then(|d| d.wallpaper_of(&m.id)));
             own.filter(|p| p.is_file()).or_else(|| src.path.clone())
         })
         .collect()
 }
 
 fn key_matches(cache: &Path, i: usize, key: &str) -> bool {
-    std::fs::read_to_string(cache.join(format!("bg-{i}.key"))).map(|k| k == key).unwrap_or(false) && valid_file(&file_for(cache, i))
+    std::fs::read_to_string(key_file(cache, i)).map(|k| k == key).unwrap_or(false) && valid_file(&file_for(cache, i))
+}
+
+/// Открывает файл фона и читает заголовок: (файл, ширина, высота). None — файла нет, подпись не та,
+/// размеры неправдоподобны или файл короче, чем обещает заголовок (битый — пересоберём).
+fn open_raw(file: &Path) -> Option<(std::fs::File, i32, i32)> {
+    let mut f = std::fs::File::open(file).ok()?;
+    let mut head = [0u8; HEADER as usize];
+    f.read_exact(&mut head).ok()?;
+    if &head[..4] != MAGIC {
+        return None;
+    }
+    let bw = i32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    let bh = i32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+    sane_size(&f, bw, bh).then_some((f, bw, bh))
 }
 
 /// Файл фона цел: верная подпись и размер совпадает с заголовком (битый — пересоберём).
 fn valid_file(file: &Path) -> bool {
-    let Ok(mut f) = std::fs::File::open(file) else { return false };
-    let mut head = [0u8; 12];
-    if f.read_exact(&mut head).is_err() || &head[..4] != MAGIC {
-        return false;
-    }
-    let bw = i32::from_le_bytes(head[4..8].try_into().unwrap());
-    let bh = i32::from_le_bytes(head[8..12].try_into().unwrap());
-    sane_size(&f, bw, bh)
+    open_raw(file).is_some()
 }
 
 /// Фон уже собран для всех мониторов?
@@ -119,135 +169,123 @@ pub fn is_fresh(cache: &Path, mons: &[RECT]) -> bool {
     let _com = crate::wallpaper::ComGuard::new();
     let src = current_source();
     let paths = wallpapers_for(mons, &src);
-    mons.iter().enumerate().all(|(i, r)| key_matches(cache, i, &key_of(&paths[i], &src, r)))
+    mons.iter()
+        .enumerate()
+        .all(|(i, r)| key_matches(cache, i, &key_of(&paths[i], &src, r)))
 }
 
-// --- GDI+ через LoadLibrary (декодирование JPG/PNG/BMP силами Windows) ---
-
-#[repr(C)]
-struct StartupInput {
-    version: u32,
-    debug_cb: usize,
-    suppress_bg_thread: i32,
-    suppress_ext_codecs: i32,
-}
-
-type FnStartup = unsafe extern "system" fn(*mut usize, *const StartupInput, *mut c_void) -> i32;
-type FnShutdown = unsafe extern "system" fn(usize);
-type FnFromFile = unsafe extern "system" fn(*const u16, *mut *mut c_void) -> i32;
-type FnGetDim = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
-type FnFromHdc = unsafe extern "system" fn(HDC, *mut *mut c_void) -> i32;
-type FnSetMode = unsafe extern "system" fn(*mut c_void, i32) -> i32;
-type FnCreateAttr = unsafe extern "system" fn(*mut *mut c_void) -> i32;
-type FnWrap = unsafe extern "system" fn(*mut c_void, i32, u32, i32) -> i32;
-type FnDraw = unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, i32, i32, i32, i32, i32, i32, i32, *mut c_void, *mut c_void, *mut c_void) -> i32;
-type FnDelete = unsafe extern "system" fn(*mut c_void) -> i32;
-
-macro_rules! proc {
-    ($lib:expr, $name:literal, $t:ty) => {{
-        match GetProcAddress($lib, concat!($name, "\0").as_ptr()) {
-            Some(f) => std::mem::transmute::<_, $t>(f),
-            None => return Err(concat!("нет функции ", $name).into()),
+/// Куда на холсте w×h ложится картинка iw×ih при способе раскладки `style` (как это делает Windows):
+/// список прямоугольников (x, y, ширина, высота) — их несколько только у «плитки».
+/// `span` — для режима «на все экраны»: (ширина и высота всего рабочего стола, сдвиг монитора от его угла).
+fn place_rects(style: u32, (w, h): (i32, i32), (iw, ih): (u32, u32), span: (i32, i32, i32, i32)) -> Vec<(i32, i32, i32, i32)> {
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    if iw == 0 || ih == 0 {
+        return rects; // пустую картинку класть некуда (и «плитка» шагала бы по нулю бесконечно)
+    }
+    let (fw, fh) = (iw as f32, ih as f32);
+    let (sw, sh) = (w as f32, h as f32);
+    match style {
+        2 => rects.push((0, 0, w, h)), // растянуть
+        6 => {
+            let s = (sw / fw).min(sh / fh);
+            let (dw, dh) = ((fw * s).round() as i32, (fh * s).round() as i32);
+            rects.push(((w - dw) / 2, (h - dh) / 2, dw, dh));
         }
-    }};
+        0 => rects.push(((w - iw as i32) / 2, (h - ih as i32) / 2, iw as i32, ih as i32)),
+        1 if (w as i64 / iw.max(1) as i64 + 1) * (h as i64 / ih.max(1) as i64 + 1) > 4096 => {
+            // слишком мелкая картинка для плитки — просто растягиваем
+            rects.push((0, 0, w, h));
+        }
+        1 => {
+            let mut y = 0;
+            while y < h {
+                let mut x = 0;
+                while x < w {
+                    rects.push((x, y, iw as i32, ih as i32));
+                    x += iw as i32;
+                }
+                y += ih as i32;
+            }
+        }
+        22 => {
+            // «на все экраны»: картинка заполняет весь рабочий стол, монитору достаётся его кусок
+            let (vw, vh, ox, oy) = span;
+            let s = (vw as f32 / fw).max(vh as f32 / fh);
+            let (dw, dh) = ((fw * s).round() as i32, (fh * s).round() as i32);
+            rects.push(((vw - dw) / 2 - ox, (vh - dh) / 2 - oy, dw, dh));
+        }
+        _ => {
+            // заполнить
+            let s = (sw / fw).max(sh / fh);
+            let (dw, dh) = ((fw * s).round() as i32, (fh * s).round() as i32);
+            rects.push(((w - dw) / 2, (h - dh) / 2, dw, dh));
+        }
+    }
+    rects
 }
 
 /// Рисует картинку в DC размером w×h так же, как Windows раскладывает обои.
 /// `span` — для режима «на все экраны»: (ширина и высота всего рабочего стола, сдвиг монитора от его угла).
+///
+/// Про память. Пока идёт рисование, GDI+ держит всю картинку раскодированной — по 4 байта на точку
+/// исходника (8K — 133 МБ; у PNG сверх того ещё 3 байта на точку и сам файл), плюс наш холст монитора.
+/// Это и есть пик; после вызова всё возвращается системе. Мониторы собираются по одному, так что пик
+/// от их числа не зависит. Уменьшить пик можно только иначе масштабируя. Рисование холста полосами
+/// (GDI+ тогда раскодирует картинку кусками, пик падает в несколько раз) проверено: точки выходят
+/// другими — при «заполнить» и «вписать» до 3% байтов отличаются на 1–2 единицы, при «по центру»
+/// и «плитке» отличий намного больше. Уменьшение картинки ещё при раскодировании — это уже два
+/// масштабирования вместо одного, точки тоже другие. А фон обязан совпадать с прежним до байта:
+/// это стережёт тест background_pixels_match_the_reference. Заранее привести картинку к 32 битам
+/// (GdipCloneBitmapArea) точек не меняет, но пик от этого только растёт — тоже проверено.
+// SAFETY: вызывающий передаёт живой контекст GDI (dc). Объекты GDI+ (картинка, холст, правила краёв)
+// создаются здесь, перед использованием проверяются на успех и удаляются здесь же по одному разу;
+// строка с путём — UTF-16 с нулём на конце и живёт до конца вызова.
 unsafe fn draw_image(dc: HDC, path: &Path, w: i32, h: i32, style: u32, span: (i32, i32, i32, i32)) -> Result<(), String> {
-    let lib = crate::util::load_system_dll("gdiplus.dll");
-    if lib.is_null() {
-        return Err("нет gdiplus.dll".into());
-    }
-    let startup = proc!(lib, "GdiplusStartup", FnStartup);
-    let shutdown = proc!(lib, "GdiplusShutdown", FnShutdown);
-    let from_file = proc!(lib, "GdipCreateBitmapFromFile", FnFromFile);
-    let get_w = proc!(lib, "GdipGetImageWidth", FnGetDim);
-    let get_h = proc!(lib, "GdipGetImageHeight", FnGetDim);
-    let from_hdc = proc!(lib, "GdipCreateFromHDC", FnFromHdc);
-    let set_interp = proc!(lib, "GdipSetInterpolationMode", FnSetMode);
-    let set_offset = proc!(lib, "GdipSetPixelOffsetMode", FnSetMode);
-    let create_attr = proc!(lib, "GdipCreateImageAttributes", FnCreateAttr);
-    let set_wrap = proc!(lib, "GdipSetImageAttributesWrapMode", FnWrap);
-    let draw = proc!(lib, "GdipDrawImageRectRectI", FnDraw);
-    let del_g = proc!(lib, "GdipDeleteGraphics", FnDelete);
-    let del_img = proc!(lib, "GdipDisposeImage", FnDelete);
-    let del_attr = proc!(lib, "GdipDisposeImageAttributes", FnDelete);
-
-    // GDI+ запускается один раз на всю программу (см. util::gdiplus)
-    let _ = (startup, shutdown, std::mem::size_of::<StartupInput>());
-    if !crate::util::gdiplus() {
-        return Err("GDI+ не запустился".into());
-    }
+    // декодирование JPG/PNG/BMP силами Windows; GDI+ общая на всю программу и не выгружается (см. gdip)
+    let gp = gdip::get()?;
     let mut result = Err("не удалось открыть картинку".to_string());
-    let mut img: *mut c_void = std::ptr::null_mut();
-    if from_file(wide(&path.display().to_string()).as_ptr(), &mut img) == 0 && !img.is_null() {
+    let mut img: G = std::ptr::null_mut();
+    if (gp.image_from_file)(wide(&path.display().to_string()).as_ptr(), &mut img) == 0 && !img.is_null() {
         let (mut iw, mut ih) = (0u32, 0u32);
-        get_w(img, &mut iw);
-        get_h(img, &mut ih);
-        let mut g: *mut c_void = std::ptr::null_mut();
-        if iw > 0 && ih > 0 && from_hdc(dc, &mut g) == 0 {
-            set_interp(g, 7); // HighQualityBicubic
-            set_offset(g, 2); // HighQuality
-            let mut attr: *mut c_void = std::ptr::null_mut();
-            create_attr(&mut attr);
+        (gp.image_width)(img, &mut iw);
+        (gp.image_height)(img, &mut ih);
+        let mut g: G = std::ptr::null_mut();
+        if iw > 0 && ih > 0 && (gp.from_hdc)(dc, &mut g) == 0 {
+            (gp.interp)(g, 7); // HighQualityBicubic
+            (gp.pixel_offset)(g, 2); // HighQuality
+            let mut attr: G = std::ptr::null_mut();
+            (gp.attr_new)(&mut attr);
             if !attr.is_null() {
-                set_wrap(attr, 3, 0, 0); // TileFlipXY — без светлой каймы по краям
-            }
-            let (fw, fh) = (iw as f32, ih as f32);
-            let (sw, sh) = (w as f32, h as f32);
-            let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
-            match style {
-                2 => rects.push((0, 0, w, h)), // растянуть
-                6 => {
-                    let s = (sw / fw).min(sh / fh);
-                    let (dw, dh) = ((fw * s).round() as i32, (fh * s).round() as i32);
-                    rects.push(((w - dw) / 2, (h - dh) / 2, dw, dh));
-                }
-                0 => rects.push(((w - iw as i32) / 2, (h - ih as i32) / 2, iw as i32, ih as i32)),
-                1 if (w as i64 / iw.max(1) as i64 + 1) * (h as i64 / ih.max(1) as i64 + 1) > 4096 => {
-                    // слишком мелкая картинка для плитки — просто растягиваем
-                    rects.push((0, 0, w, h));
-                }
-                1 => {
-                    let mut y = 0;
-                    while y < h {
-                        let mut x = 0;
-                        while x < w {
-                            rects.push((x, y, iw as i32, ih as i32));
-                            x += iw as i32;
-                        }
-                        y += ih as i32;
-                    }
-                }
-                22 => {
-                    // «на все экраны»: картинка заполняет весь рабочий стол, монитору достаётся его кусок
-                    let (vw, vh, ox, oy) = span;
-                    let s = (vw as f32 / fw).max(vh as f32 / fh);
-                    let (dw, dh) = ((fw * s).round() as i32, (fh * s).round() as i32);
-                    rects.push(((vw - dw) / 2 - ox, (vh - dh) / 2 - oy, dw, dh));
-                }
-                _ => {
-                    // заполнить
-                    let s = (sw / fw).max(sh / fh);
-                    let (dw, dh) = ((fw * s).round() as i32, (fh * s).round() as i32);
-                    rects.push(((w - dw) / 2, (h - dh) / 2, dw, dh));
-                }
+                (gp.attr_wrap)(attr, 3, 0, 0); // TileFlipXY — без светлой каймы по краям
             }
             let mut ok = true;
-            for (x, y, dw, dh) in rects {
-                ok &= draw(g, img, x, y, dw, dh, 0, 0, iw as i32, ih as i32, 2, attr, std::ptr::null_mut(), std::ptr::null_mut()) == 0;
+            for (x, y, dw, dh) in place_rects(style, (w, h), (iw, ih), span) {
+                let none = std::ptr::null_mut(); // без обратного вызова для прерывания рисования
+                ok &= (gp.draw_image_part)(g, img, x, y, dw, dh, 0, 0, iw as i32, ih as i32, 2, attr, none, none) == 0;
             }
             if !attr.is_null() {
-                del_attr(attr);
+                (gp.del_attr)(attr);
             }
-            del_g(g);
-            result = if ok { Ok(()) } else { Err("GDI+ не смог нарисовать картинку".into()) };
+            (gp.del_graphics)(g);
+            result = if ok {
+                Ok(())
+            } else {
+                Err("GDI+ не смог нарисовать картинку".into())
+            };
         }
-        del_img(img);
+        (gp.del_image)(img);
     }
-    windows_sys::Win32::Foundation::FreeLibrary(lib);
     result
+}
+
+/// Что собрать для одного монитора.
+struct Job<'a> {
+    i: usize, // номер монитора
+    w: i32,   // его размер
+    h: i32,
+    span: (i32, i32, i32, i32), // для «на все экраны»: размер всего рабочего стола и сдвиг монитора
+    path: &'a Option<PathBuf>,  // обои этого монитора (None — только цвет фона)
+    key: &'a str,               // ключ, под которым фон будет считаться готовым
 }
 
 /// Собирает фон под текущие обои для каждого монитора (только там, где он устарел). Выполняется в фоновом потоке.
@@ -257,12 +295,20 @@ pub fn build(cache: &Path, mons: &[RECT]) -> Result<usize, String> {
     let src = current_source();
     let paths = wallpapers_for(mons, &src);
     // общий прямоугольник всех мониторов — для режима «на все экраны»
-    let vs = mons.iter().fold(mons.first().copied().unwrap_or(RECT { left: 0, top: 0, right: 1, bottom: 1 }), |a, r| RECT {
-        left: a.left.min(r.left),
-        top: a.top.min(r.top),
-        right: a.right.max(r.right),
-        bottom: a.bottom.max(r.bottom),
-    });
+    let vs = mons.iter().fold(
+        mons.first().copied().unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        }),
+        |a, r| RECT {
+            left: a.left.min(r.left),
+            top: a.top.min(r.top),
+            right: a.right.max(r.right),
+            bottom: a.bottom.max(r.bottom),
+        },
+    );
     let mut changed = 0usize;
     for (i, r) in mons.iter().enumerate() {
         let key = key_of(&paths[i], &src, r);
@@ -270,7 +316,15 @@ pub fn build(cache: &Path, mons: &[RECT]) -> Result<usize, String> {
             continue;
         }
         let span = (vs.right - vs.left, vs.bottom - vs.top, r.left - vs.left, r.top - vs.top);
-        match build_one(cache, i, r.right - r.left, r.bottom - r.top, &paths[i], &src, span, &key) {
+        let job = Job {
+            i,
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+            span,
+            path: &paths[i],
+            key: &key,
+        };
+        match build_one(cache, &src, &job) {
             Ok(()) => changed |= 1 << i.min(31),
             Err(e) => log(&format!("фон монитора {} не собран: {e}", i + 1)),
         }
@@ -279,14 +333,24 @@ pub fn build(cache: &Path, mons: &[RECT]) -> Result<usize, String> {
     for i in mons.len()..8 {
         let _ = std::fs::remove_file(file_for(cache, i));
         let _ = std::fs::remove_file(prev_for(cache, i));
-        let _ = std::fs::remove_file(cache.join(format!("bg-{i}.key")));
+        let _ = std::fs::remove_file(key_file(cache, i));
     }
     let _ = std::fs::remove_file(cache.join("bg.raw"));
     let _ = std::fs::remove_file(cache.join("bg.key"));
     Ok(changed)
 }
 
-fn build_one(cache: &Path, i: usize, w: i32, h: i32, path: &Option<PathBuf>, src: &Source, span: (i32, i32, i32, i32), key: &str) -> Result<(), String> {
+fn build_one(cache: &Path, src: &Source, job: &Job) -> Result<(), String> {
+    let (w, h) = (job.w, job.h);
+    // ниже по этим числам считается длина буфера точек — нулевой и «вывернутый» размер отсекаем сразу
+    if w <= 0 || h <= 0 {
+        return Err("у монитора нулевой размер".into());
+    }
+    // SAFETY: контекст и картинка в памяти создаются здесь и здесь же освобождаются (на всех путях).
+    // BITMAPINFO — простая структура из чисел: нули корректны, размер заголовка выставлен.
+    // `bits` — адрес точек картинки bmp: их ровно w*h по 4 байта (высота задана отрицательной — строки
+    // идут сверху вниз; w и h положительны — проверено выше). Срез px живёт только до записи файла,
+    // а картинка удаляется после неё. GdiFlush перед чтением точек дожидается конца рисования.
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
         let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -304,33 +368,26 @@ fn build_one(cache: &Path, i: usize, w: i32, h: i32, path: &Option<PathBuf>, src
         let old = SelectObject(dc, bmp as _);
         // сначала заливаем цветом фона Windows
         let brush = CreateSolidBrush(src.color);
-        FillRect(dc, &windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h }, brush);
+        FillRect(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            brush,
+        );
         DeleteObject(brush as _);
-        let drawn = match path {
-            Some(p) => draw_image(dc, p, w, h, src.style, span),
+        let drawn = match job.path {
+            Some(p) => draw_image(dc, p, w, h, src.style, job.span),
             None => Ok(()),
         };
         GdiFlush();
         let res = match drawn {
             Ok(()) => {
-                let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-                let tmp = cache.join(format!("bg-{i}.raw.part"));
-                let write = (|| -> std::io::Result<()> {
-                    let mut f = std::fs::File::create(&tmp)?;
-                    f.write_all(MAGIC)?;
-                    f.write_all(&w.to_le_bytes())?;
-                    f.write_all(&h.to_le_bytes())?;
-                    f.write_all(px)?;
-                    drop(f);
-                    // старый фон не удаляем, а откладываем — с него пойдёт анимация перехода
-                    let cur = file_for(cache, i);
-                    if cur.is_file() {
-                        let _ = std::fs::rename(&cur, prev_for(cache, i));
-                    }
-                    std::fs::rename(&tmp, cur)?;
-                    std::fs::write(cache.join(format!("bg-{i}.key")), key)
-                })();
-                write.map_err(|e| e.to_string())
+                let px = std::slice::from_raw_parts(bits as *const u8, w as usize * h as usize * 4);
+                store(cache, job.i, w, h, px, job.key).map_err(|e| e.to_string())
             }
             Err(e) => Err(e),
         };
@@ -344,6 +401,29 @@ fn build_one(cache: &Path, i: usize, w: i32, h: i32, path: &Option<PathBuf>, src
     }
 }
 
+/// Записывает файл фона: заголовок и точки w×h (по 4 байта на точку, строки сверху вниз).
+fn write_raw(file: &Path, w: i32, h: i32, px: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::File::create(file)?;
+    f.write_all(MAGIC)?;
+    f.write_all(&w.to_le_bytes())?;
+    f.write_all(&h.to_le_bytes())?;
+    f.write_all(px)
+}
+
+/// Кладёт готовый фон монитора `i` на место: сначала пишет во временный файл (читатель не увидит
+/// половину картинки), прежний фон откладывает, новый переименовывает и записывает его ключ.
+fn store(cache: &Path, i: usize, w: i32, h: i32, px: &[u8], key: &str) -> std::io::Result<()> {
+    let tmp = cache.join(format!("bg-{i}.raw.part"));
+    write_raw(&tmp, w, h, px)?;
+    // старый фон не удаляем, а откладываем — с него пойдёт анимация перехода
+    let cur = file_for(cache, i);
+    if cur.is_file() {
+        let _ = std::fs::rename(&cur, prev_for(cache, i));
+    }
+    std::fs::rename(&tmp, cur)?;
+    std::fs::write(key_file(cache, i), key)
+}
+
 /// Размеры из заголовка правдоподобны и файл действительно такого размера (не битый).
 fn sane_size(f: &std::fs::File, bw: i32, bh: i32) -> bool {
     (1..=32768).contains(&bw)
@@ -353,29 +433,23 @@ fn sane_size(f: &std::fs::File, bw: i32, bh: i32) -> bool {
 
 /// Читает из файла фона прямоугольник (x, y, w, h) в буфер BGRA (строки сверху вниз).
 pub fn read_rect(file: &Path, x: i32, y: i32, w: i32, h: i32, out: &mut [u32]) -> bool {
-    let Ok(mut f) = std::fs::File::open(file) else { return false };
-    let mut head = [0u8; 12];
-    if f.read_exact(&mut head).is_err() || &head[..4] != MAGIC {
-        return false;
-    }
-    let bw = i32::from_le_bytes(head[4..8].try_into().unwrap());
-    let bh = i32::from_le_bytes(head[8..12].try_into().unwrap());
-    if !sane_size(&f, bw, bh) || w <= 0 || h <= 0 || out.len() < (w * h) as usize {
+    let Some((mut f, bw, bh)) = open_raw(file) else { return false };
+    // w и h проверяем до умножения, а площадь считаем в u64: в i32 большие числа переполнились бы
+    if w <= 0 || h <= 0 || (out.len() as u64) < w as u64 * h as u64 {
         return false;
     }
     // что вылезло за край экрана, заполняем крайними точками (для размытия и оценки яркости это честнее нулей)
     let cx0 = x.max(0);
     let cx1 = (x as i64 + w as i64).min(bw as i64) as i32;
     if cx0 >= cx1 {
-        out[..(w * h) as usize].fill(0); // прямоугольник целиком за краем
+        out[..w as usize * h as usize].fill(0); // прямоугольник целиком за краем
         return true;
     }
     let n = (cx1 - cx0) as usize;
     let off = (cx0 - x) as usize;
     let mut row = vec![0u8; n * 4];
-    for r in 0..h {
+    for (r, dst) in out.chunks_exact_mut(w as usize).take(h as usize).enumerate() {
         let sy = (y as i64 + r as i64).clamp(0, bh as i64 - 1) as u64;
-        let dst = &mut out[(r * w) as usize..((r + 1) * w) as usize];
         let pos = HEADER + (sy * bw as u64 + cx0 as u64) * 4;
         if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut row).is_err() {
             return false;
@@ -390,13 +464,12 @@ pub fn read_rect(file: &Path, x: i32, y: i32, w: i32, h: i32, out: &mut [u32]) -
     true
 }
 
-/// Средняя яркость (0..255) фона в прямоугольнике — берём каждый 4-й пиксель, этого достаточно.
 /// Сколько под текстом светлых и тёмных точек (доли от 0 до 1) — по каждой 4-й точке.
 pub fn luma_split(file: &Path, x: i32, y: i32, w: i32, h: i32) -> Option<(f32, f32)> {
     if w <= 0 || h <= 0 {
         return None;
     }
-    let mut buf = vec![0u32; (w * h) as usize];
+    let mut buf = vec![0u32; w as usize * h as usize];
     if !read_rect(file, x, y, w, h, &mut buf) {
         return None;
     }
@@ -413,27 +486,11 @@ pub fn luma_split(file: &Path, x: i32, y: i32, w: i32, h: i32) -> Option<(f32, f
             n += 1;
         }
     }
-    if n == 0 { None } else { Some((light as f32 / n as f32, dark as f32 / n as f32)) }
-}
-
-#[allow(dead_code)]
-pub fn avg_luma(file: &Path, x: i32, y: i32, w: i32, h: i32) -> Option<u32> {
-    if w <= 0 || h <= 0 {
-        return None;
+    if n == 0 {
+        None
+    } else {
+        Some((light as f32 / n as f32, dark as f32 / n as f32))
     }
-    let mut buf = vec![0u32; (w * h) as usize];
-    if !read_rect(file, x, y, w, h, &mut buf) {
-        return None;
-    }
-    let (mut sum, mut n) = (0u64, 0u64);
-    for row in buf.chunks(w as usize).step_by(4) {
-        for p in row.iter().step_by(4) {
-            let (r, g, b) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
-            sum += ((r * 299 + g * 587 + b * 114) / 1000) as u64;
-            n += 1;
-        }
-    }
-    if n == 0 { None } else { Some((sum / n) as u32) }
 }
 
 /// Уменьшенная копия фона монитора (для окна настроек): берём по 2×2 точки на пиксель.
@@ -441,15 +498,8 @@ pub fn thumbnail(file: &Path, tw: i32, th: i32) -> Option<Vec<u32>> {
     if tw <= 0 || th <= 0 {
         return None;
     }
-    let mut f = std::fs::File::open(file).ok()?;
-    let mut head = [0u8; 12];
-    f.read_exact(&mut head).ok()?;
-    if &head[..4] != MAGIC {
-        return None;
-    }
-    let bw = i32::from_le_bytes(head[4..8].try_into().unwrap());
-    let bh = i32::from_le_bytes(head[8..12].try_into().unwrap());
-    if !sane_size(&f, bw, bh) || tw > 16384 || th > 16384 {
+    let (mut f, bw, bh) = open_raw(file)?;
+    if tw > 16384 || th > 16384 {
         return None;
     }
     let mut out = vec![0u32; (tw * th) as usize];
@@ -475,3 +525,6 @@ pub fn thumbnail(file: &Path, tw: i32, th: i32) -> Option<Vec<u32>> {
     }
     Some(out)
 }
+
+#[cfg(test)]
+mod tests;

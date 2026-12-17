@@ -2,7 +2,9 @@
 # на структуру с DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32 (её кладёт build.rs, перед ней
 # метка HORA_LOADCFG_v1). Тогда системные DLL, нужные при запуске (dwmapi, winhttp, d3d11 и т. д.),
 # Windows ищет только в System32, а не в папке рядом с exe (например, в «Загрузках»).
-# GNU ld для x64 этот каталог сам не заполняет — поэтому делаем это после сборки.
+# GNU ld для x64 этот каталог сам не заполняет, поэтому скрипт вписывает его после сборки. Нынешний
+# компоновщик rust-lld заполняет сам — тогда скрипт записывает то же самое и служит проверкой:
+# если структуры в exe нет, он падает и сборка останавливается.
 # Запуск: powershell -ExecutionPolicy Bypass -File tools\pe-harden.ps1 путь\к\Hora.exe
 param([Parameter(Mandatory = $true)][string]$Exe)
 $ErrorActionPreference = 'Stop'

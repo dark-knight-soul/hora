@@ -44,7 +44,7 @@
 |---|---|
 | Memory when idle | **~5 MB** |
 | CPU when idle | **0 %** — wakes up once a minute to redraw the clock |
-| Size | a single ~4.5 MB file (~3 MB of it are bundled fonts) |
+| Size | a single ~4.6 MB file (~3.5 MB of it are bundled fonts) |
 | Live wallpapers | rendered by the GPU in a **separate process** that only runs while they are on; when the desktop is covered by windows, the screen is locked or a laptop is on battery, everything pauses and the memory is released |
 
 ## Download
@@ -117,7 +117,7 @@ No telemetry, no accounts, no ads.
 
 ## Building from source
 
-All you need is Rust (stable, `x86_64-pc-windows-gnu` toolchain — installs without administrator rights via [rustup](https://rustup.rs)).
+All you need is Rust (stable, `x86_64-pc-windows-gnu` toolchain — installs without administrator rights via [rustup](https://rustup.rs)) plus two of its add-ons — run `rustup target add x86_64-pc-windows-gnullvm` and `rustup component add rust-mingw-x86_64-pc-windows-gnullvm` once (the reason is in `.cargo/config.toml`).
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1     # the program in dist\
@@ -132,14 +132,20 @@ Releases are signed with an ECDSA P-256 key (`tools/new-signing-key.ps1` — onc
 
 | File | What's inside |
 |---|---|
-| `src/main.rs` | tray, menu, timers, `config.ini` watching, autostart |
-| `src/ui.rs` | settings window: drawn by hand (GDI+ for shapes, GDI ClearType for text), smooth scrolling and animations in sync with the display |
-| `src/clock.rs` | clock and weather: alpha-blended rendering and embedding into the desktop (on Windows 11 24H2 — under the icons inside Progman) |
+| `src/main.rs` | module list and startup; the rest of the program lives in folders |
+| `src/cli.rs` | command line and service modes (install, update, windowless checks) |
+| `src/app/` | program state and actions on it by topic: wallpapers, favorites, weather, updates, hotkeys, autostart, tray |
+| `src/menu/` | tray menu: item numbers, label lists, building the menu and running commands |
+| `src/winproc/` | main window: startup, message loop, timers, desktop watching |
+| `src/ui.rs`, `src/ui/` | settings window: drawn by hand (GDI+ for shapes, GDI ClearType for text), smooth scrolling and animations in sync with the display; one file per page |
+| `src/gdip.rs` | loading GDI+ on demand (from System32 only) |
+| `src/clock.rs`, `src/clock/` | clock and weather: styles, alpha-blended rendering and embedding into the desktop (on Windows 11 24H2 — under the icons inside Progman) |
 | `src/bg.rs` | a copy of the wallpaper sized to the screen — the clock window paints the wallpaper under itself |
 | `src/wallpaper.rs` | picking, downloading and setting wallpapers, favorites and the blacklist |
-| `src/live.rs` | live wallpapers: Direct3D 11, Direct2D, DirectComposition and Media Foundation in a separate process; frames are shared through composition surfaces |
-| `src/setup.rs` | installer and uninstaller without third-party tools (the same exe named `HoraSetup.exe`) |
-| `src/weather.rs`, `src/http.rs` | weather (Open-Meteo) and downloads via the built-in WinHTTP with the system proxy |
+| `src/live.rs`, `src/live/` | live wallpapers: Direct3D 11, Direct2D, DirectComposition and Media Foundation in a separate process; frames are shared through composition surfaces |
+| `src/setup.rs`, `src/update.rs` | installer and uninstaller without third-party tools (the same exe named `HoraSetup.exe`); updates with signature verification |
+| `src/weather.rs`, `src/http.rs`, `src/json.rs` | weather (Open-Meteo), downloads via the built-in WinHTTP with the system proxy, and the shared parser of server replies (JSON) |
+| `src/config.rs`, `src/i18n.rs`, `src/util.rs`, `src/crash.rs` | settings (config.ini), translations, shared helpers and the log, crash report |
 | `build.rs` | manifest and icon — drawn in code, no external tools |
 | `tools/make_font.py` | generator of the "WallClock Split" font (Latin + Cyrillic) |
 | `tools/make_pixel_fonts.py` | generator of the "Hora Pixel" and "Hora Block" pixel fonts |

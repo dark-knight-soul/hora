@@ -1,4 +1,5 @@
-# Автосборка: после каждого коммита и в каждом запросе на слияние собрать Hora и прогнать тесты.
+# Автосборка: после каждого коммита и в каждом запросе на слияние проверить оформление и clippy,
+# собрать Hora и прогнать тесты.
 # Готовый Hora.exe (без подписи обновлений) лежит в «Artifacts» запуска.
 name: Build
 
@@ -15,31 +16,55 @@ jobs:
   build:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v7
+      # действия закреплены по номеру коммита (тег можно передвинуть, коммит — нет);
+      # номера обновляет Dependabot, версия для людей — в комментарии справа
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # тот же набор, что и у автора: GNU-вариант Rust, без Visual Studio
-      - name: Rust (x86_64-pc-windows-gnu)
+      # тот же набор, что и у автора: GNU-вариант Rust без Visual Studio; собираем под цель gnullvm
+      # встроенным компоновщиком rust-lld (почему — в .cargo/config.toml)
+      - name: Rust (x86_64-pc-windows-gnullvm)
         shell: powershell
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy,rustfmt
           rustup default stable-x86_64-pc-windows-gnu
+          rustup target add x86_64-pc-windows-gnullvm
+          rustup component add rust-mingw-x86_64-pc-windows-gnullvm
           rustc --version
+          # Как в build.ps1: пути сборочной машины в exe заменяем на «~» (иначе в файле остаётся имя
+          # пользователя). RUSTFLAGS отменяет флаги из .cargo/config.toml, поэтому повторяем и их.
+          $flags = "--remap-path-prefix=$env:USERPROFILE=~ -Clinker-flavor=ld.lld -Clink-self-contained=yes"
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "RUSTFLAGS=$flags`n")
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Tests
-        run: cargo test --release
+      # единое оформление кода (настройки — в rustfmt.toml)
+      - name: Format
+        run: cargo fmt --check
+
+      # типичные ошибки и небрежности; любое замечание останавливает сборку.
+      # Сюда же входит правило из Cargo.toml: у каждого блока unsafe должен быть комментарий SAFETY.
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # --locked: версии библиотек — ровно те, что записаны в Cargo.lock
+      # Сначала обычная (отладочная) сборка: в ней работают проверки переполнения чисел и debug_assert,
+      # которых нет в выпускной. Потом — выпускная, та, что уходит пользователям.
+      - name: Tests (debug)
+        run: cargo test --locked
+
+      - name: Tests (release)
+        run: cargo test --locked --release
 
       - name: Build
         shell: powershell
         run: |
-          cargo build --release
+          cargo build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # защита от подмены DLL рядом с exe (GNU ld сам не заполняет LOAD_CONFIG)
-          & .\tools\pe-harden.ps1 target\release\Hora.exe
+          # защита от подмены DLL рядом с exe: скрипт вписывает LOAD_CONFIG и падает, если структуры нет
+          & .\tools\pe-harden.ps1 target\x86_64-pc-windows-gnullvm\release\Hora.exe
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Hora-${{ github.sha }}
-          path: target/release/Hora.exe
+          path: target/x86_64-pc-windows-gnullvm/release/Hora.exe
           retention-days: 14

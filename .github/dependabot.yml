@@ -1,10 +1,17 @@
-# Dependabot раз в месяц проверяет версии действий GitHub в .github/workflows
-# и предлагает обновление запросом на слияние (сборка и тесты проверят его сами).
-# Библиотеки Rust сюда не включены намеренно: версии windows и windows-sys
-# закреплены в Cargo.toml (более новые требуют ассемблер в системе).
+# Dependabot раз в месяц проверяет версии действий GitHub в .github/workflows и библиотек Rust
+# из Cargo.toml и предлагает обновление запросом на слияние (оформление, clippy, сборка и тесты
+# проверят его сами). Библиотеки windows* выходят одной версией — обновляем их одним запросом.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      windows:
+        patterns:
+          - "windows*"

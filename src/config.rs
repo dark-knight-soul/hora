@@ -1,6 +1,11 @@
-// Настройки: простой INI-файл config.ini рядом с exe.
+// Настройки: простой INI-файл config.ini в папке данных программы (util::app_dir).
 // Файл можно править руками — программа сама заметит изменения и применит их.
 use std::path::Path;
+use std::str::FromStr;
+
+// Перечисления настроек «один вариант из нескольких» и их слова для файла.
+mod choices;
+pub use choices::*;
 
 /// Особое значение цвета: подбирать светлый/тёмный текст по яркости обоев под часами.
 pub const COLOR_AUTO: u32 = 0xFF00_0000;
@@ -8,54 +13,54 @@ pub const COLOR_AUTO: u32 = 0xFF00_0000;
 #[derive(Clone, PartialEq)]
 pub struct Config {
     // --- обои ---
-    pub source: String,     // wallhaven | folder | both
-    pub interval_min: u32,  // 0 = не менять автоматически
+    pub source: Source,    // wallhaven | folder | both | favorites
+    pub interval_min: u32, // 0 = не менять автоматически
     pub paused: bool,
-    pub wall_mode: String,  // same (одинаковые) | per_monitor (разные) | span (единые на все экраны)
-    pub folder: String,     // пусто = папка wallpapers рядом с программой
-    pub topics: String,     // выбранные категории через запятую (nature,space…); пусто = query
-    pub schedule: bool,          // свои категории на каждое время суток
-    pub schedule_hours: String,  // когда начинаются утро, день, вечер и ночь: 6,12,18,23
+    pub wall_mode: WallMode,      // same (одинаковые) | per_monitor (разные) | span (единые на все экраны)
+    pub folder: String,           // пусто = папка wallpapers рядом с программой
+    pub topics: String,           // выбранные категории через запятую (nature,space…); пусто = query
+    pub schedule: bool,           // свои категории на каждое время суток
+    pub schedule_hours: String,   // когда начинаются утро, день, вечер и ночь: 6,12,18,23
     pub topics_slot: [String; 4], // категории утра, дня, вечера и ночи (пусто — как основные)
-    pub query: String,      // теги для поиска на Wallhaven
-    pub sorting: String,    // toplist | random
-    pub top_range: String,  // 1d 3d 1w 1M 3M 6M 1y
-    pub categories: String, // general/anime/people, например 100
-    pub atleast: String,    // минимальное разрешение, auto = как у монитора
-    pub ratios: String,     // пропорции, auto = как у монитора
-    pub fit: String,        // fill | fit | stretch | center | tile | span
+    pub query: String,            // теги для поиска на Wallhaven
+    pub sorting: Sorting,         // toplist | random
+    pub top_range: String,        // 1d 3d 1w 1M 3M 6M 1y
+    pub categories: String,       // general/anime/people, например 100
+    pub atleast: String,          // минимальное разрешение, auto = как у монитора
+    pub ratios: String,           // пропорции, auto = как у монитора
+    pub fit: WallFit,             // fill | fit | stretch | center | tile | span
     pub cache_keep: u32,
     pub favorites_mix: u32, // как часто показывать избранное среди новых обоев, % (0 — никогда)
-    pub anim: String,  // none | fade | slide | wipe | circle | blinds | random
-    pub anim_ms: u32,  // длительность анимации, мс
+    pub anim: WallAnim,     // none | fade | slide | wipe | circle | blinds | random
+    pub anim_ms: u32,       // длительность анимации, мс
     // --- часы ---
     pub clock: bool,
-    pub clock_monitor: String, // primary | second | all
-    pub style: String,    // hero | photo | minimal | pixel | block | split | vertical | words | calendar | outline | poster | line | techno | analog
-    pub font: String,     // auto | имя шрифта для крупного текста
-    pub font2: String,    // auto | имя шрифта для мелкого текста
-    pub color: u32,       // 0xRRGGBB или COLOR_AUTO
-    pub opacity: u32,     // 10..100
-    pub scale: u32,       // проценты, 100 = обычный размер
-    pub position: String, // center | top | bottom | left | right | top-left | ...
-    pub offset_x: i32,    // сдвиг в процентах ширины экрана
-    pub offset_y: i32,    // сдвиг в процентах высоты экрана
+    pub clock_monitor: MonitorChoice, // primary | second | all
+    pub style: Style, // hero | photo | minimal | pixel | block | split | vertical | words | calendar | outline | poster | line | techno | analog
+    pub font: String, // auto | имя шрифта для крупного текста
+    pub font2: String, // auto | имя шрифта для мелкого текста
+    pub color: u32,   // 0xRRGGBB или COLOR_AUTO
+    pub opacity: u32, // 10..100
+    pub scale: u32,   // проценты, 100 = обычный размер
+    pub position: Position, // center | top | bottom | left | right | top-left | ...
+    pub offset_x: i32, // сдвиг в процентах ширины экрана
+    pub offset_y: i32, // сдвиг в процентах высоты экрана
     pub seconds: bool,
-    pub pixel_glow: bool,  // «Пиксельное табло»: мягкое свечение вокруг точек
-    pub blink_colon: bool, // «Пиксельное табло» и «Блочный пиксель»: двоеточие мигает раз в секунду
-    pub lang: String,        // ru | en
-    pub time_format: String, // auto | 24 | 12
+    pub pixel_glow: bool,        // «Пиксельное табло»: мягкое свечение вокруг точек
+    pub blink_colon: bool,       // «Пиксельное табло» и «Блочный пиксель»: двоеточие мигает раз в секунду
+    pub lang: Lang,              // ru | en
+    pub time_format: TimeFormat, // auto | 24 | 12
     pub shadow: bool,
-    pub backdrop: String, // подложка под часами: off | on | auto (только на пёстром фоне)
+    pub backdrop: Backdrop,    // подложка под часами: off | on | auto (только на пёстром фоне)
     pub backdrop_opacity: u32, // непрозрачность подложки, % (100 — сплошная)
-    pub ui_theme: String, // тема окна настроек: auto | light | dark
-    pub ui_lang: String,  // язык окна и меню: auto (как в Windows) | ru | en
-    pub update_check: bool, // раз в день проверять, нет ли новой версии
-    pub hotkeys: bool,       // глобальные горячие клавиши
-    pub hotkey_next: String, // следующие обои, например Win+Alt+N
-    pub hotkey_fav: String,  // текущие обои — в избранное
-    pub hotkey_open: String, // открыть окно настроек
-    pub hotkey_ban: String,  // «больше не показывать» обои под курсором
+    pub ui_theme: UiTheme,     // тема окна настроек: auto | light | dark
+    pub ui_lang: UiLang,       // язык окна и меню: auto (как в Windows) | ru | en
+    pub update_check: bool,    // раз в день проверять, нет ли новой версии
+    pub hotkeys: bool,         // глобальные горячие клавиши
+    pub hotkey_next: String,   // следующие обои, например Win+Alt+N
+    pub hotkey_fav: String,    // текущие обои — в избранное
+    pub hotkey_open: String,   // открыть окно настроек
+    pub hotkey_ban: String,    // «больше не показывать» обои под курсором
     /// Не настройка, а подсказка при рисовании: фон под текстом пёстрый — нужен плотный ореол.
     pub halo: bool,
     // --- погода ---
@@ -63,69 +68,74 @@ pub struct Config {
     pub weather_city: String,
     pub weather_lat: f64,
     pub weather_lon: f64,
-    pub weather_position: String, // как position у часов
-    pub weather_monitor: String,  // primary | second | all
-    pub weather_scale: u32,       // проценты
+    pub weather_position: Position,     // как position у часов
+    pub weather_monitor: MonitorChoice, // primary | second | all
+    pub weather_scale: u32,             // проценты
     // --- живые обои ---
-    pub live: String,         // off | effects | video
-    pub live_effect: String,  // snow | rain | stars | leaves | fireflies | weather
-    pub live_density: u32,    // 1 мало, 2 средне, 3 много
-    pub live_battery: bool,   // замирать при работе от батареи
-    pub video_source: String, // both | folder | we (Wallpaper Engine)
-    pub video_folder: String, // своя папка с видео (пусто = videos рядом с программой)
-    pub video: String,        // какое видео сейчас
-    pub video_rotate: bool,   // менять видео с тем же интервалом, что и обои
+    pub live: LiveMode,            // off | effects | video
+    pub live_effect: LiveEffect,   // snow | rain | stars | leaves | fireflies | weather
+    pub live_density: u32,         // 1 мало, 2 средне, 3 много
+    pub live_battery: bool,        // замирать при работе от батареи
+    pub video_source: VideoSource, // both | folder | we (Wallpaper Engine)
+    pub video_folder: String,      // своя папка с видео (пусто = videos рядом с программой)
+    pub video: String,             // какое видео сейчас
+    pub video_rotate: bool,        // менять видео с тем же интервалом, что и обои
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
-            source: "wallhaven".into(),
+            source: Source::Wallhaven,
             interval_min: 30,
             paused: false,
-            wall_mode: "same".into(),
+            wall_mode: WallMode::Same,
             folder: String::new(),
             topics: String::new(),
             schedule: false,
             schedule_hours: "6,12,18,23".into(),
             // утром — светлая природа, вечером — закаты, ночью — тёмное и космос; днём — основные
-            topics_slot: ["nature,forest,mountains".into(), String::new(), "sunset,sea,city".into(), "space,dark,minimalism".into()],
+            topics_slot: [
+                "nature,forest,mountains".into(),
+                String::new(),
+                "sunset,sea,city".into(),
+                "space,dark,minimalism".into(),
+            ],
             query: String::new(),
-            sorting: "toplist".into(),
+            sorting: Sorting::Toplist,
             top_range: "1M".into(),
             categories: "100".into(),
             atleast: "auto".into(),
             ratios: "auto".into(),
-            fit: "fill".into(),
+            fit: WallFit::Fill,
             cache_keep: 30,
             favorites_mix: 20,
-            anim: "fade".into(),
+            anim: WallAnim::Fade,
             anim_ms: 900,
             clock: true,
-            clock_monitor: "primary".into(),
-            style: "hero".into(),
+            clock_monitor: MonitorChoice::Primary,
+            style: Style::Hero,
             font: "auto".into(),
             font2: "auto".into(),
             color: 0xFFFFFF,
             opacity: 100,
             scale: 100,
-            position: "center".into(),
+            position: Position::Center,
             offset_x: 0,
             offset_y: -4,
             seconds: false,
             pixel_glow: true,
             blink_colon: false,
-            lang: if crate::i18n::system_ru() { "ru".into() } else { "en".into() },
-            time_format: "auto".into(),
+            lang: if crate::i18n::system_ru() { Lang::Ru } else { Lang::En },
+            time_format: TimeFormat::Auto,
             shadow: true,
-            backdrop: "off".into(),
+            backdrop: Backdrop::Off,
             backdrop_opacity: 80,
-            ui_theme: "auto".into(),
-            ui_lang: "auto".into(),
+            ui_theme: UiTheme::Auto,
+            ui_lang: UiLang::Auto,
             update_check: true,
             hotkeys: true,
             hotkey_next: "Win+Alt+N".into(),
-            hotkey_fav: "Win+Alt+H".into(), // H — «сердечко» (Win+Alt+F часто занято)
+            hotkey_fav: "Win+Alt+H".into(),  // H — «сердечко» (Win+Alt+F часто занято)
             hotkey_open: "Win+Alt+O".into(), // O — open
             hotkey_ban: "Win+Alt+X".into(),  // X — убрать
             halo: false,
@@ -133,20 +143,28 @@ impl Default for Config {
             weather_city: String::new(),
             weather_lat: 0.0,
             weather_lon: 0.0,
-            weather_position: "top-right".into(),
-            weather_monitor: "primary".into(),
+            weather_position: Position::TopRight,
+            weather_monitor: MonitorChoice::Primary,
             weather_scale: 100,
-            live: "off".into(),
-            live_effect: "snow".into(),
+            live: LiveMode::Off,
+            live_effect: LiveEffect::Snow,
             live_density: 2,
             live_battery: true,
-            video_source: "both".into(),
+            video_source: VideoSource::Both,
             video_folder: String::new(),
             video: String::new(),
             video_rotate: true,
         }
     }
 }
+
+/// Самый длинный период смены обоев — 30 дней. Период дальше переводится в секунды и миллисекунды
+/// (таймеры Windows); с этим пределом он помещается в u32 даже в миллисекундах (2 592 000 000).
+const INTERVAL_MAX_MIN: u32 = 30 * 24 * 60;
+
+/// Сколько обоев самое большее хранить в кэше. Предел — только защита от опечатки вроде 4000000000;
+/// он нарочно щедрый: уменьшенное число стёрло бы с диска скачанные картинки.
+const CACHE_KEEP_MAX: u32 = 100_000;
 
 fn parse_bool(v: &str) -> Option<bool> {
     match v.to_lowercase().as_str() {
@@ -156,8 +174,102 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
+/// Выключатель из файла; непонятное слово — оставить как было.
+fn flag(v: &str, old: bool) -> bool {
+    parse_bool(v).unwrap_or(old)
+}
+
+/// Целое число из файла: необязательный знак и цифры, больше ничего («12.5», «1e3», «0x10» — не числа).
+/// Число, которое не помещается даже в i64, — тоже число, просто очень большое: оно упрётся в границу
+/// настройки, как и любое другое слишком большое.
+fn parse_int(v: &str) -> Option<i64> {
+    let (negative, digits) = match v.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, v.strip_prefix('+').unwrap_or(v)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<i64>().unwrap_or(i64::MAX);
+    Some(if negative { -n } else { n })
+}
+
+/// Число настройки в границах lo..=hi. Число за границей (в том числе отрицательное у настройки, где
+/// минус не имеет смысла) прижимается к ближайшей границе; не число — остаётся прежнее значение.
+/// Одно правило на все числа: человеку не нужно помнить, где опечатка «сбрасывает», а где «поправляет».
+fn number(v: &str, old: u32, lo: u32, hi: u32) -> u32 {
+    parse_int(v).map_or(old, |n| n.clamp(lo as i64, hi as i64) as u32)
+}
+
+/// То же для чисел со знаком (сдвиги влево/вверх записываются с минусом).
+fn signed(v: &str, old: i32, lo: i32, hi: i32) -> i32 {
+    parse_int(v).map_or(old, |n| n.clamp(lo as i64, hi as i64) as i32)
+}
+
+/// Цвет из файла: RRGGBB, с решёткой или без; короткая запись RGB (как в веб-страницах: «#FA0» —
+/// это «#FFAA00») и запись с прозрачностью AARRGGBB (прозрачность отбрасываем — у неё своя настройка
+/// opacity, а старший байт занят под COLOR_AUTO). Любая другая длина и любые другие знаки — None.
+///
+/// Почему короткую запись разворачиваем, а не отвергаем: «#FFF» пишут, имея в виду белый, «#000» —
+/// чёрный. Раньше обе читались как число (0x000FFF — голубой, 0x000000), а если отвергать — «#000»
+/// молча превратился бы в цвет по умолчанию (белый), то есть в прямо противоположное задуманному.
+fn parse_color(v: &str) -> Option<u32> {
+    if v.eq_ignore_ascii_case("auto") {
+        return Some(COLOR_AUTO);
+    }
+    let hex = v.strip_prefix('#').unwrap_or(v);
+    // from_str_radix принял бы и знак («+FFFFF»), поэтому цифры проверяем сами
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let x = u32::from_str_radix(hex, 16).ok()?;
+    match hex.len() {
+        // каждая цифра повторяется: F → FF (умножение на 0x11)
+        3 => Some((((x >> 8) & 0xF) * 0x11_0000) | (((x >> 4) & 0xF) * 0x1100) | ((x & 0xF) * 0x11)),
+        6 | 8 => Some(x & 0xFF_FFFF),
+        _ => None,
+    }
+}
+
+/// Список категорий: строчными буквами и без пробелов (их ставят после запятых).
+fn topic_list(v: &str) -> String {
+    v.to_lowercase().replace(' ', "")
+}
+
+/// Слово из файла → вариант настройки. Регистр букв не важен; незнакомое слово — вариант «для незнакомых»
+/// (Default перечисления, см. choices.rs). Именно он, а не «как было строкой выше»: так вели себя
+/// и прежние версии, где слово хранилось как есть и не подходило ни под одну ветку кода.
+fn word<T: FromStr + Default>(v: &str) -> T {
+    v.to_lowercase().parse().unwrap_or_default()
+}
+
 fn b(v: bool) -> &'static str {
-    if v { "1" } else { "0" }
+    if v {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+/// Строка config.ini → (ключ строчными буквами, значение без пробелов по краям).
+/// None — в строке нет настройки: пустая, комментарий, заголовок раздела или нет знака «=».
+fn key_value(raw: &str) -> Option<(String, &str)> {
+    let line = raw.trim().trim_start_matches('\u{feff}');
+    if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+        return None;
+    }
+    let (k, v) = line.split_once('=')?;
+    let k = k.trim().to_lowercase();
+    // комментарий в конце строки после « ;» (кроме путей и текстов — там «;» может быть частью значения)
+    let free_text = matches!(
+        k.as_str(),
+        "folder" | "query" | "weather_city" | "font" | "font2" | "video_folder" | "video"
+    );
+    let v = match v.find(" ;") {
+        Some(i) if !free_text => &v[..i],
+        _ => v,
+    };
+    Some((k, v.trim()))
 }
 
 /// Время суток для расписания тем.
@@ -214,127 +326,206 @@ impl Config {
             return None;
         }
         // Блокнот при «Юникоде» сохраняет в UTF-16 — понимаем и его
-        let text = if bytes.starts_with(&[0xFF, 0xFE]) {
-            let w: Vec<u16> = bytes[2..].chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-            String::from_utf16_lossy(&w)
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
+        Some(Self::parse(&crate::util::text_from_bytes(&bytes)))
+    }
+
+    /// Разбор текста config.ini. Чего в тексте нет или что записано с ошибкой — остаётся по умолчанию:
+    /// файл правят руками, и опечатка в одной строке не должна сбрасывать остальные настройки.
+    fn parse(text: &str) -> Config {
         let mut c = Config::default();
-        for raw in text.lines() {
-            let line = raw.trim().trim_start_matches('\u{feff}');
-            if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let k = k.trim().to_lowercase();
-            // комментарий в конце строки после « ;» (кроме путей и текстов — там «;» может быть частью значения)
-            let free_text = matches!(k.as_str(), "folder" | "query" | "weather_city" | "font" | "font2" | "video_folder" | "video");
-            let v = match v.find(" ;") {
-                Some(i) if !free_text => &v[..i],
-                _ => v,
-            }
-            .trim()
-            .to_string();
-            match k.as_str() {
-                "source" => c.source = v.to_lowercase(),
-                "interval_min" => c.interval_min = v.parse().unwrap_or(c.interval_min),
-                "paused" => c.paused = parse_bool(&v).unwrap_or(c.paused),
-                // старый ключ из прошлых версий
-                "per_monitor" => {
-                    if parse_bool(&v) == Some(true) {
-                        c.wall_mode = "per_monitor".into();
-                    }
-                }
-                "wall_mode" => c.wall_mode = v.to_lowercase(),
-                "folder" => c.folder = v,
-                "topics" => c.topics = v.to_lowercase().replace(' ', ""),
-                "schedule" => c.schedule = parse_bool(&v).unwrap_or(c.schedule),
-                "schedule_hours" => c.schedule_hours = v.replace(' ', ""),
-                "topics_morning" => c.topics_slot[0] = v.to_lowercase().replace(' ', ""),
-                "topics_day" => c.topics_slot[1] = v.to_lowercase().replace(' ', ""),
-                "topics_evening" => c.topics_slot[2] = v.to_lowercase().replace(' ', ""),
-                "topics_night" => c.topics_slot[3] = v.to_lowercase().replace(' ', ""),
-                "query" => c.query = v,
-                "sorting" => c.sorting = v.to_lowercase(),
-                "top_range" => c.top_range = v,
-                "categories" => c.categories = v,
-                "atleast" => c.atleast = v,
-                "ratios" => c.ratios = v,
-                "fit" => c.fit = v.to_lowercase(),
-                "cache_keep" => c.cache_keep = v.parse().unwrap_or(c.cache_keep),
-                "favorites_mix" => c.favorites_mix = v.parse::<u32>().unwrap_or(c.favorites_mix).min(100),
-                "anim" => c.anim = v.to_lowercase(),
-                "anim_ms" => c.anim_ms = v.parse::<u32>().unwrap_or(c.anim_ms).clamp(150, 5000),
-                "clock" => c.clock = parse_bool(&v).unwrap_or(c.clock),
-                "clock_monitor" => c.clock_monitor = v.to_lowercase(),
-                "style" => c.style = v.to_lowercase(),
-                "font" => c.font = v,
-                "font2" => c.font2 = v,
-                "color" => {
-                    if v.eq_ignore_ascii_case("auto") {
-                        c.color = COLOR_AUTO;
-                    } else if let Ok(x) = u32::from_str_radix(v.trim_start_matches('#'), 16) {
-                        c.color = x & 0xFFFFFF;
-                    }
-                }
-                "opacity" => c.opacity = v.parse::<u32>().unwrap_or(c.opacity).clamp(10, 100),
-                "scale" => c.scale = v.parse::<u32>().unwrap_or(c.scale).clamp(30, 300),
-                "position" => c.position = v.to_lowercase(),
-                "offset_x" => c.offset_x = v.parse::<i32>().unwrap_or(c.offset_x).clamp(-100, 100),
-                "offset_y" => c.offset_y = v.parse::<i32>().unwrap_or(c.offset_y).clamp(-100, 100),
-                "seconds" => c.seconds = parse_bool(&v).unwrap_or(c.seconds),
-                "pixel_glow" => c.pixel_glow = parse_bool(&v).unwrap_or(c.pixel_glow),
-                "blink_colon" => c.blink_colon = parse_bool(&v).unwrap_or(c.blink_colon),
-                "hotkeys" => c.hotkeys = parse_bool(&v).unwrap_or(c.hotkeys),
-                "hotkey_next" => c.hotkey_next = v,
-                "hotkey_fav" => c.hotkey_fav = v,
-                "hotkey_open" => c.hotkey_open = v,
-                "hotkey_ban" => c.hotkey_ban = v,
-                "lang" => c.lang = v.to_lowercase(),
-                "time_format" => c.time_format = v.to_lowercase(),
-                "shadow" => c.shadow = parse_bool(&v).unwrap_or(c.shadow),
-                "backdrop" => c.backdrop = v.to_lowercase(),
-                "backdrop_opacity" => c.backdrop_opacity = v.parse::<u32>().unwrap_or(c.backdrop_opacity).clamp(10, 100),
-                "ui_theme" => c.ui_theme = v.to_lowercase(),
-                "update_check" => c.update_check = parse_bool(&v).unwrap_or(c.update_check),
-                "ui_lang" => {
-                    let v = v.to_lowercase();
-                    c.ui_lang = if matches!(v.as_str(), "auto" | "ru" | "en") { v } else { "auto".into() };
-                }
-                "weather" => c.weather = parse_bool(&v).unwrap_or(c.weather),
-                "weather_city" => c.weather_city = v,
-                "weather_lat" => c.weather_lat = v.parse::<f64>().ok().filter(|x| x.is_finite() && (-90.0..=90.0).contains(x)).unwrap_or(c.weather_lat),
-                "weather_lon" => c.weather_lon = v.parse::<f64>().ok().filter(|x| x.is_finite() && (-180.0..=180.0).contains(x)).unwrap_or(c.weather_lon),
-                "weather_position" => c.weather_position = v.to_lowercase(),
-                "weather_monitor" => c.weather_monitor = v.to_lowercase(),
-                "weather_scale" => c.weather_scale = v.parse::<u32>().unwrap_or(c.weather_scale).clamp(30, 300),
-                "live" => {
-                    let v = v.to_lowercase();
-                    c.live = if matches!(v.as_str(), "off" | "effects" | "video") { v } else { "off".into() };
-                }
-                "live_effect" => c.live_effect = v.to_lowercase(),
-                "live_density" => c.live_density = v.parse::<u32>().unwrap_or(c.live_density).clamp(1, 3),
-                "live_battery" => c.live_battery = parse_bool(&v).unwrap_or(c.live_battery),
-                "video_source" => c.video_source = v.to_lowercase(),
-                "video_folder" => c.video_folder = v,
-                "video" => c.video = v,
-                "video_rotate" => c.video_rotate = parse_bool(&v).unwrap_or(c.video_rotate),
-                _ => {}
-            }
+        for (k, v) in text.lines().filter_map(key_value) {
+            c.set(&k, v);
         }
-        Some(c)
+        c
+    }
+
+    /// Записывает одну настройку из файла. Заголовки разделов ([clock] и другие) при чтении не важны:
+    /// ключ узнаётся по имени, в каком бы месте файла он ни стоял. Незнакомый ключ пропускается.
+    fn set(&mut self, k: &str, v: &str) {
+        let _known = self.set_wallpaper(k, v)
+            || self.set_search(k, v)
+            || self.set_clock_look(k, v)
+            || self.set_clock_details(k, v)
+            || self.set_window(k, v)
+            || self.set_weather(k, v)
+            || self.set_live(k, v);
+    }
+
+    /// [wallpaper], начало: откуда и как часто брать обои, категории и расписание. true — ключ отсюда.
+    fn set_wallpaper(&mut self, k: &str, v: &str) -> bool {
+        match k {
+            "source" => self.source = word(v),
+            "interval_min" => self.interval_min = number(v, self.interval_min, 0, INTERVAL_MAX_MIN),
+            "paused" => self.paused = flag(v, self.paused),
+            // старый ключ из прошлых версий
+            "per_monitor" => {
+                if parse_bool(v) == Some(true) {
+                    self.wall_mode = WallMode::PerMonitor;
+                }
+            }
+            "wall_mode" => self.wall_mode = word(v),
+            "folder" => self.folder = v.into(),
+            "topics" => self.topics = topic_list(v),
+            "schedule" => self.schedule = flag(v, self.schedule),
+            "schedule_hours" => self.schedule_hours = v.replace(' ', ""),
+            "topics_morning" => self.topics_slot[0] = topic_list(v),
+            "topics_day" => self.topics_slot[1] = topic_list(v),
+            "topics_evening" => self.topics_slot[2] = topic_list(v),
+            "topics_night" => self.topics_slot[3] = topic_list(v),
+            _ => return false,
+        }
+        true
+    }
+
+    /// [wallpaper], конец: поиск на Wallhaven, раскладка, кэш и анимация смены.
+    fn set_search(&mut self, k: &str, v: &str) -> bool {
+        match k {
+            "query" => self.query = v.into(),
+            "sorting" => self.sorting = word(v),
+            "top_range" => self.top_range = v.into(),
+            "categories" => self.categories = v.into(),
+            "atleast" => self.atleast = v.into(),
+            "ratios" => self.ratios = v.into(),
+            "fit" => self.fit = word(v),
+            "cache_keep" => self.cache_keep = number(v, self.cache_keep, 0, CACHE_KEEP_MAX),
+            "favorites_mix" => self.favorites_mix = number(v, self.favorites_mix, 0, 100),
+            "anim" => self.anim = word(v),
+            "anim_ms" => self.anim_ms = number(v, self.anim_ms, 150, 5000),
+            _ => return false,
+        }
+        true
+    }
+
+    /// [clock], начало: показывать ли часы, где и какими — стиль, шрифты, цвет, размер, место.
+    fn set_clock_look(&mut self, k: &str, v: &str) -> bool {
+        match k {
+            "clock" => self.clock = flag(v, self.clock),
+            "clock_monitor" => self.clock_monitor = word(v),
+            "style" => self.style = word(v),
+            "font" => self.font = v.into(),
+            "font2" => self.font2 = v.into(),
+            // непонятный цвет не меняет прежний
+            "color" => self.color = parse_color(v).unwrap_or(self.color),
+            "opacity" => self.opacity = number(v, self.opacity, 10, 100),
+            "scale" => self.scale = number(v, self.scale, 30, 300),
+            "position" => self.position = Position::from_loose_word(&v.to_lowercase()),
+            "offset_x" => self.offset_x = signed(v, self.offset_x, -100, 100),
+            "offset_y" => self.offset_y = signed(v, self.offset_y, -100, 100),
+            _ => return false,
+        }
+        true
+    }
+
+    /// [clock], конец: секунды, мигание, язык и формат времени, тень и подложка.
+    fn set_clock_details(&mut self, k: &str, v: &str) -> bool {
+        match k {
+            "seconds" => self.seconds = flag(v, self.seconds),
+            "pixel_glow" => self.pixel_glow = flag(v, self.pixel_glow),
+            "blink_colon" => self.blink_colon = flag(v, self.blink_colon),
+            "lang" => self.lang = word(v),
+            "time_format" => self.time_format = word(v),
+            "shadow" => self.shadow = flag(v, self.shadow),
+            "backdrop" => self.backdrop = word(v),
+            "backdrop_opacity" => self.backdrop_opacity = number(v, self.backdrop_opacity, 10, 100),
+            _ => return false,
+        }
+        true
+    }
+
+    /// [window]: окно настроек, проверка обновлений и горячие клавиши.
+    fn set_window(&mut self, k: &str, v: &str) -> bool {
+        match k {
+            "ui_theme" => self.ui_theme = word(v),
+            "ui_lang" => self.ui_lang = word(v),
+            "update_check" => self.update_check = flag(v, self.update_check),
+            "hotkeys" => self.hotkeys = flag(v, self.hotkeys),
+            "hotkey_next" => self.hotkey_next = v.into(),
+            "hotkey_fav" => self.hotkey_fav = v.into(),
+            "hotkey_open" => self.hotkey_open = v.into(),
+            "hotkey_ban" => self.hotkey_ban = v.into(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// [weather]: виджет погоды, город и его координаты.
+    fn set_weather(&mut self, k: &str, v: &str) -> bool {
+        // координата — только настоящее число в пределах карты; иначе остаётся прежняя
+        let coord = |old: f64, max: f64| v.parse::<f64>().ok().filter(|x| x.is_finite() && x.abs() <= max).unwrap_or(old);
+        match k {
+            "weather" => self.weather = flag(v, self.weather),
+            "weather_city" => self.weather_city = v.into(),
+            "weather_lat" => self.weather_lat = coord(self.weather_lat, 90.0),
+            "weather_lon" => self.weather_lon = coord(self.weather_lon, 180.0),
+            "weather_position" => self.weather_position = Position::from_loose_word(&v.to_lowercase()),
+            "weather_monitor" => self.weather_monitor = word(v),
+            "weather_scale" => self.weather_scale = number(v, self.weather_scale, 30, 300),
+            _ => return false,
+        }
+        true
+    }
+
+    /// [live]: живые обои — эффекты и видео.
+    fn set_live(&mut self, k: &str, v: &str) -> bool {
+        match k {
+            "live" => self.live = word(v),
+            "live_effect" => self.live_effect = word(v),
+            "live_density" => self.live_density = number(v, self.live_density, 1, 3),
+            "live_battery" => self.live_battery = flag(v, self.live_battery),
+            "video_source" => self.video_source = word(v),
+            "video_folder" => self.video_folder = v.into(),
+            "video" => self.video = v.into(),
+            "video_rotate" => self.video_rotate = flag(v, self.video_rotate),
+            _ => return false,
+        }
+        true
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let text = format!(
-"; Настройки WallClock. Можно править прямо здесь — программа подхватит изменения сама.
+        let tmp = path.with_extension("ini.tmp");
+        std::fs::write(&tmp, self.to_ini().replace('\n', "\r\n"))?;
+        std::fs::rename(&tmp, path)
+    }
 
+    /// Текст config.ini (переводы строк — простые «\n»; в файл они пишутся как принято в Windows).
+    /// Собирается из кусков по разделам файла; каждый кусок — готовый текст с подсказками, в том же
+    /// виде, в каком он лежит в файле. Текст закреплён эталоном (см. тесты, golden_*.ini).
+    fn to_ini(&self) -> String {
+        [
+            "; Настройки Hora. Можно править прямо здесь — программа подхватит изменения сама.\n".to_string(),
+            self.ini_wallpaper(),
+            self.ini_search(),
+            self.ini_clock_look(),
+            self.ini_clock_details(),
+            self.ini_window(),
+            self.ini_weather(),
+            self.ini_live(),
+        ]
+        .concat()
+    }
+
+    /// [wallpaper], начало: откуда и как часто брать обои, категории и расписание.
+    fn ini_wallpaper(&self) -> String {
+        let Config {
+            source,
+            interval_min,
+            wall_mode,
+            ..
+        } = self;
+        let (paused, schedule) = (b(self.paused), b(self.schedule));
+        let (folder, topics, schedule_hours) = (
+            Self::clean(&self.folder),
+            Self::clean(&self.topics),
+            Self::clean(&self.schedule_hours),
+        );
+        let [topics_morning, topics_day, topics_evening, topics_night] = self.topics_slot.each_ref().map(|t| Self::clean(t));
+        format!(
+            "
 [wallpaper]
-; откуда брать обои: wallhaven (интернет) | folder (своя папка) | both (то и другое)
+; откуда брать обои: wallhaven (интернет) | folder (своя папка) | both (то и другое) | favorites (только избранное)
 source = {source}
 ; как часто менять, в минутах (0 = только вручную)
-interval_min = {interval}
+interval_min = {interval_min}
 ; 1 = автосмена на паузе
 paused = {paused}
 ; обои на нескольких мониторах: same (одинаковые) | per_monitor (разные) | span (единые — одна картинка на все экраны)
@@ -356,7 +547,28 @@ topics_morning = {topics_morning}
 topics_day = {topics_day}
 topics_evening = {topics_evening}
 topics_night = {topics_night}
-; свой запрос для Wallhaven (если категории не выбраны), например: nature mountains   или   abstract dark
+"
+        )
+    }
+
+    /// [wallpaper], конец: поиск на Wallhaven, раскладка, кэш и анимация смены.
+    fn ini_search(&self) -> String {
+        let Config {
+            sorting,
+            top_range,
+            categories,
+            atleast,
+            ratios,
+            fit,
+            cache_keep,
+            favorites_mix,
+            anim,
+            anim_ms,
+            ..
+        } = self;
+        let query = Self::clean(&self.query);
+        format!(
+            "; свой запрос для Wallhaven (если категории не выбраны), например: nature mountains   или   abstract dark
 query = {query}
 ; toplist = популярные за период | random = случайные
 sorting = {sorting}
@@ -378,7 +590,31 @@ favorites_mix = {favorites_mix}
 anim = {anim}
 ; длительность анимации, мс
 anim_ms = {anim_ms}
+"
+        )
+    }
 
+    /// [clock], начало: показывать ли часы, где и какими — стиль, шрифты, цвет, размер, место.
+    fn ini_clock_look(&self) -> String {
+        let Config {
+            clock_monitor,
+            style,
+            opacity,
+            scale,
+            position,
+            offset_x,
+            offset_y,
+            ..
+        } = self;
+        let clock = b(self.clock);
+        let (font, font2) = (Self::clean(&self.font), Self::clean(&self.font2));
+        let color = if self.color == COLOR_AUTO {
+            "auto".to_string()
+        } else {
+            format!("{:06X}", self.color)
+        };
+        format!(
+"
 [clock]
 ; 1 = показывать часы на рабочем столе
 clock = {clock}
@@ -405,7 +641,22 @@ position = {position}
 ; сдвиг в процентах экрана (минус = влево/вверх)
 offset_x = {offset_x}
 offset_y = {offset_y}
-; 1 = показывать секунды (перерисовка раз в секунду)
+"
+        )
+    }
+
+    /// [clock], конец: секунды, мигание, язык и формат времени, тень и подложка.
+    fn ini_clock_details(&self) -> String {
+        let Config {
+            lang,
+            time_format,
+            backdrop,
+            backdrop_opacity,
+            ..
+        } = self;
+        let (seconds, pixel_glow, blink_colon, shadow) = (b(self.seconds), b(self.pixel_glow), b(self.blink_colon), b(self.shadow));
+        format!(
+            "; 1 = показывать секунды (перерисовка раз в секунду)
 seconds = {seconds}
 ; «Пиксельное табло»: 1 = мягкое свечение вокруг точек
 pixel_glow = {pixel_glow}
@@ -421,7 +672,18 @@ shadow = {shadow}
 backdrop = {backdrop}
 ; непрозрачность подложки, % (100 — сплошная, 10 — почти невидимая)
 backdrop_opacity = {backdrop_opacity}
+"
+        )
+    }
 
+    /// [window]: окно настроек, проверка обновлений и горячие клавиши.
+    fn ini_window(&self) -> String {
+        let Config { ui_theme, ui_lang, .. } = self;
+        let (update_check, hotkeys) = (b(self.update_check), b(self.hotkeys));
+        let [hotkey_next, hotkey_fav, hotkey_open, hotkey_ban] =
+            [&self.hotkey_next, &self.hotkey_fav, &self.hotkey_open, &self.hotkey_ban].map(|k| Self::clean(k));
+        format!(
+            "
 [window]
 ; тема окна настроек: auto (как в Windows) | light (светлая) | dark (тёмная)
 ui_theme = {ui_theme}
@@ -439,7 +701,23 @@ hotkey_fav = {hotkey_fav}
 hotkey_open = {hotkey_open}
 ; больше не показывать обои (на нескольких мониторах — того, где курсор мыши)
 hotkey_ban = {hotkey_ban}
+"
+        )
+    }
 
+    /// [weather]: виджет погоды, город и его координаты.
+    fn ini_weather(&self) -> String {
+        let Config {
+            weather_lat,
+            weather_lon,
+            weather_position,
+            weather_monitor,
+            weather_scale,
+            ..
+        } = self;
+        let (weather, weather_city) = (b(self.weather), Self::clean(&self.weather_city));
+        format!(
+            "
 [weather]
 ; 1 = показывать виджет погоды на рабочем столе (данные: open-meteo.com, без ключа)
 weather = {weather}
@@ -453,7 +731,23 @@ weather_position = {weather_position}
 weather_monitor = {weather_monitor}
 ; размер виджета, %
 weather_scale = {weather_scale}
+"
+        )
+    }
 
+    /// [live]: живые обои — эффекты и видео.
+    fn ini_live(&self) -> String {
+        let Config {
+            live,
+            live_effect,
+            live_density,
+            video_source,
+            ..
+        } = self;
+        let (live_battery, video_rotate) = (b(self.live_battery), b(self.video_rotate));
+        let (video_folder, video) = (Self::clean(&self.video_folder), Self::clean(&self.video));
+        format!(
+            "
 [live]
 ; живые обои: off (выключены) | effects (эффекты поверх обоев) | video (видео вместо картинки)
 live = {live}
@@ -471,76 +765,8 @@ video_folder = {video_folder}
 video = {video}
 ; 1 = менять видео с тем же интервалом, что и обои
 video_rotate = {video_rotate}
-",
-            source = self.source,
-            interval = self.interval_min,
-            paused = b(self.paused),
-            wall_mode = self.wall_mode,
-            folder = Self::clean(&self.folder),
-            topics = Self::clean(&self.topics),
-            schedule = b(self.schedule),
-            schedule_hours = Self::clean(&self.schedule_hours),
-            topics_morning = Self::clean(&self.topics_slot[0]),
-            topics_day = Self::clean(&self.topics_slot[1]),
-            topics_evening = Self::clean(&self.topics_slot[2]),
-            topics_night = Self::clean(&self.topics_slot[3]),
-            query = Self::clean(&self.query),
-            sorting = self.sorting,
-            top_range = self.top_range,
-            categories = self.categories,
-            atleast = self.atleast,
-            ratios = self.ratios,
-            fit = self.fit,
-            cache_keep = self.cache_keep,
-            favorites_mix = self.favorites_mix,
-            anim = self.anim,
-            anim_ms = self.anim_ms,
-            clock = b(self.clock),
-            clock_monitor = self.clock_monitor,
-            style = self.style,
-            font = Self::clean(&self.font),
-            font2 = Self::clean(&self.font2),
-            color = if self.color == COLOR_AUTO { "auto".to_string() } else { format!("{:06X}", self.color) },
-            opacity = self.opacity,
-            scale = self.scale,
-            position = self.position,
-            offset_x = self.offset_x,
-            offset_y = self.offset_y,
-            seconds = b(self.seconds),
-            pixel_glow = b(self.pixel_glow),
-            blink_colon = b(self.blink_colon),
-            lang = self.lang,
-            time_format = self.time_format,
-            shadow = b(self.shadow),
-            backdrop = self.backdrop,
-            backdrop_opacity = self.backdrop_opacity,
-            ui_theme = self.ui_theme,
-            ui_lang = Self::clean(&self.ui_lang),
-            update_check = b(self.update_check),
-            hotkeys = b(self.hotkeys),
-            hotkey_next = Self::clean(&self.hotkey_next),
-            hotkey_fav = Self::clean(&self.hotkey_fav),
-            hotkey_open = Self::clean(&self.hotkey_open),
-            hotkey_ban = Self::clean(&self.hotkey_ban),
-            weather = b(self.weather),
-            weather_city = Self::clean(&self.weather_city),
-            weather_lat = self.weather_lat,
-            weather_lon = self.weather_lon,
-            weather_position = self.weather_position,
-            weather_monitor = self.weather_monitor,
-            weather_scale = self.weather_scale,
-            live = Self::clean(&self.live),
-            live_effect = Self::clean(&self.live_effect),
-            live_density = self.live_density,
-            live_battery = b(self.live_battery),
-            video_source = Self::clean(&self.video_source),
-            video_folder = Self::clean(&self.video_folder),
-            video = Self::clean(&self.video),
-            video_rotate = b(self.video_rotate),
-        );
-        let tmp = path.with_extension("ini.tmp");
-        std::fs::write(&tmp, text.replace('\n', "\r\n"))?;
-        std::fs::rename(&tmp, path)
+"
+        )
     }
 
     /// Строки без управляющих символов — чтобы значение не «перетекло» на следующую строку файла.
@@ -551,7 +777,7 @@ video_rotate = {video_rotate}
     /// Двоеточие сейчас мигает? Только в пиксельных стилях: они всегда рисуются своими шрифтами,
     /// а в них есть «пустое двоеточие» той же ширины — цифры не прыгают.
     pub fn blinking(&self) -> bool {
-        self.blink_colon && matches!(self.style.as_str(), "pixel" | "block")
+        self.blink_colon && self.style.is_pixel_font()
     }
 
     /// Перерисовывать часы раз в секунду (секунды на экране или мигающее двоеточие).
@@ -560,86 +786,13 @@ video_rotate = {video_rotate}
     }
 
     pub fn is_24h(&self) -> bool {
-        match self.time_format.as_str() {
-            "12" => false,
-            "24" => true,
-            _ => self.lang != "en",
+        match self.time_format {
+            TimeFormat::H12 => false,
+            TimeFormat::H24 => true,
+            TimeFormat::Auto => self.lang != Lang::En,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Обещание совместимости (к версии 1.0): любой config.ini, записанный прошлыми версиями,
-    // читается и дальше — новые ключи получают значения по умолчанию, лишние пропускаются.
-    #[test]
-    fn config_compat() {
-        let dir = std::env::temp_dir().join(format!("hora-config-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("config.ini");
-
-        // 1) всё, что пишет save(), читается обратно без потерь
-        let mut c = Config::default();
-        c.interval_min = 7;
-        c.topics = "space,sea".into();
-        c.font = "Hora Pixel".into();
-        c.wall_mode = "span".into();
-        c.ui_lang = "en".into();
-        c.update_check = false;
-        c.folder = r"D:\Картинки; отпуск".into();
-        c.save(&p).unwrap();
-        assert!(Config::try_load(&p).unwrap() == c, "save → load меняет настройки");
-
-        // 2) файл самой первой версии (WallClock): старый ключ per_monitor, CRLF, комментарии,
-        //    неизвестный ключ и ни одного из новых ключей
-        let old = "; Настройки WallClock
-[wallpaper]
-source = folder
-interval_min = 30
-per_monitor = 1
-something_removed = 5
-[clock]
-style = photo ; как на фото
-";
-        std::fs::write(&p, old).unwrap();
-        let o = Config::try_load(&p).unwrap();
-        let d = Config::default();
-        assert_eq!((o.source.as_str(), o.interval_min, o.wall_mode.as_str(), o.style.as_str()), ("folder", 30, "per_monitor", "photo"));
-        assert!(o.font == d.font && o.update_check == d.update_check && o.ui_lang == d.ui_lang && o.schedule == d.schedule);
-
-        // 3) сохранён Блокнотом в «Юникоде» (UTF-16 с меткой FF FE)
-        let mut bytes = vec![0xFF, 0xFE];
-        for u in "interval_min = 45
-".encode_utf16() {
-            bytes.extend_from_slice(&u.to_le_bytes());
-        }
-        std::fs::write(&p, bytes).unwrap();
-        assert_eq!(Config::try_load(&p).unwrap().interval_min, 45);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // время суток по часу: границы, ночь через полночь, «0» у ночи, ошибки в файле
-    #[test]
-    fn slots() {
-        let mut c = Config::default();
-        let got: Vec<usize> = (0..24).map(|h| c.slot_at(h)).collect();
-        assert_eq!(got, [3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3]);
-        c.schedule_hours = "7,11,17,0".into();
-        assert_eq!((c.slot_at(23), c.slot_at(0), c.slot_at(6), c.slot_at(7), c.slot_at(17)), (2, 3, 3, 0, 2));
-        c.schedule_hours = "12,6,18,23".into(); // не по порядку — берём обычные часы
-        assert_eq!(c.slot_hours(), [6, 12, 18, 23]);
-        c.schedule_hours = "a,b".into();
-        assert_eq!(c.slot_hours(), [6, 12, 18, 23]);
-        // расписание выключено — основные темы; у дня пусто — тоже основные
-        c.schedule_hours = "6,12,18,23".into();
-        c.topics = "cars".into();
-        assert_eq!(c.topics_at(20), "cars");
-        c.schedule = true;
-        assert_eq!(c.topics_at(20), "sunset,sea,city");
-        assert_eq!(c.topics_at(14), "cars");
-        assert_eq!(c.topics_at(2), "space,dark,minimalism");
-    }
-}
+mod tests;
