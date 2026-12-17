@@ -307,7 +307,8 @@ mod tests {
         assert!(matches!(&manual, UpdState::Failed(e) if !e.is_empty()));
         let view = view_of(&manual, false);
         assert!(view.failed && !view.busy && view.available.is_none());
-        assert!(view.text.contains("не удалось запустить проверку"), "{}", view.text);
+        // надпись — на языке системы: на машине сборки GitHub он английский
+        assert!(view.text.contains(tr("не удалось запустить проверку")), "{}", view.text);
         // после такой ошибки кнопку можно нажать снова
         assert!(can_check(&manual));
         // фоновая проверка об этом молчит — как и об остальных своих неудачах
