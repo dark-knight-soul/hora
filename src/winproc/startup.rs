@@ -164,15 +164,7 @@ fn prepare(app: &mut App, first_run: bool) {
         app.save_cfg();
         // установленная (не переносная) копия при первом запуске сама включает автозапуск —
         // обои и часы должны быть на месте и после перезагрузки; выключается в «Прочее»
-        let installed = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.to_path_buf()))
-            .map(|d| {
-                [false, true]
-                    .iter()
-                    .any(|all| setup::install_dir(*all).map(|i| setup::same_path(&i, &d)).unwrap_or(false))
-            })
-            .unwrap_or(false);
+        let installed = setup::is_installed_copy();
         // (не удалось — причину записал сам set_autostart)
         if autostart_on_first_run(installed, autostart_enabled()) && set_autostart(true) {
             log("первый запуск установленной копии — автозапуск включён");
@@ -192,7 +184,7 @@ fn prepare(app: &mut App, first_run: bool) {
         let text = tr("Программа перезапущена. Нажмите, чтобы сообщить об ошибке на GitHub — это поможет её исправить.");
         app.balloon(tr("Hora закрылась из-за ошибки"), text);
     }
-    migrate_autostart();
+    migrate_autostart(setup::is_installed_copy());
     update::cleanup(); // остатки прошлого обновления
     if app.cfg.update_check {
         set_timer(app.hwnd(), T_UPDATE, 30_000);

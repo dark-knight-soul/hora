@@ -237,6 +237,19 @@ pub(crate) fn install_dir(all: bool) -> Option<PathBuf> {
     known_folder(if all { &FOLDERID_ProgramFiles } else { &FOLDERID_UserProgramFiles }).map(|p| p.join("Hora"))
 }
 
+/// Эта копия — установленная (лежит в папке установки «для себя» или «для всех»), а не переносная.
+pub(crate) fn is_installed_copy() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+        .map(|d| {
+            [false, true]
+                .iter()
+                .any(|all| install_dir(*all).map(|i| same_path(&i, &d)).unwrap_or(false))
+        })
+        .unwrap_or(false)
+}
+
 /// Ярлык в меню «Пуск».
 fn shortcut_path(all: bool) -> Option<PathBuf> {
     known_folder(if all { &FOLDERID_CommonPrograms } else { &FOLDERID_Programs }).map(|p| p.join("Hora.lnk"))

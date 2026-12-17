@@ -22,11 +22,22 @@ struct Migration {
     rewrite: bool,
 }
 
-/// `old_entry` — есть запись под прежним названием; `target` — куда ведёт нынешняя запись
-/// (None — её нет); `exists` — есть ли такой файл. Запись переписываем, когда переносим её со старого
-/// названия или когда она ведёт в никуда (программу переложили в другую папку). Если автозапуск
-/// выключен (записи нет вовсе) — не включаем его сами.
-fn plan_migration(old_entry: bool, target: Option<&Path>, exists: impl FnOnce(&Path) -> bool) -> Migration {
+/// `installed` — эта копия установленная (не переносная); `old_entry` — есть запись под прежним
+/// названием; `target` — куда ведёт нынешняя запись (None — её нет); `exists` — есть ли такой файл.
+/// Запись переписываем, когда переносим её со старого названия или когда она ведёт в никуда
+/// (программу переложили в другую папку). Если автозапуск выключен (записи нет вовсе) — не включаем
+/// его сами.
+///
+/// Переносная копия запись не трогает вовсе. Раньше она забирала себе запись, ведущую в никуда, —
+/// и копия, запущенная «посмотреть» из другой папки, становилась автозапуском вместо установленной
+/// Hora. Себе переносная копия включает автозапуск только по просьбе — переключателем в «Прочее».
+fn plan_migration(installed: bool, old_entry: bool, target: Option<&Path>, exists: impl FnOnce(&Path) -> bool) -> Migration {
+    if !installed {
+        return Migration {
+            delete_old: false,
+            rewrite: false,
+        };
+    }
     let dangling = target.is_some_and(|p| !exists(p));
     Migration {
         delete_old: old_entry,
@@ -69,14 +80,26 @@ fn switched(on: bool, code: u32) -> bool {
     code == 0 || (!on && code == NO_SUCH_ENTRY)
 }
 
+/// Включён ли автозапуск именно этой копии. Запись, ведущая к другой копии Hora (установленной или
+/// переносной из другой папки), здесь не считается: иначе переключатель в переносной копии
+/// показывал бы «включено», а нажатие на него удаляло бы автозапуск той, другой копии.
 pub(crate) fn autostart_enabled() -> bool {
-    run_entry_exists(APP_NAME)
+    let me = std::env::current_exe().ok();
+    points_to(autostart_target().as_deref(), me.as_deref())
+}
+
+/// Ведёт ли запись автозапуска (`target`, None — записи нет) к этой программе (`me`).
+fn points_to(target: Option<&Path>, me: Option<&Path>) -> bool {
+    matches!((target, me), (Some(t), Some(m)) if crate::setup::same_path(t, m))
 }
 
 /// Программа раньше называлась WallClock: запись автозапуска под старым именем переносим
-/// на новое, а путь к программе обновляем (её могли переложить в другую папку).
-pub(crate) fn migrate_autostart() {
-    let plan = plan_migration(run_entry_exists(OLD_APP_NAME), autostart_target().as_deref(), |p| p.is_file());
+/// на новое, а путь к программе обновляем (её могли переложить в другую папку). Только для
+/// установленной копии (`installed`) — см. plan_migration.
+pub(crate) fn migrate_autostart(installed: bool) {
+    let plan = plan_migration(installed, run_entry_exists(OLD_APP_NAME), autostart_target().as_deref(), |p| {
+        p.is_file()
+    });
     if plan.delete_old {
         let _ = delete_run_entry(OLD_APP_NAME);
         log("автозапуск перенесён: WallClock → Hora");
@@ -150,7 +173,7 @@ mod tests {
         for target in [None, Some(Path::new("C:\\Hora\\Hora.exe"))] {
             for exists in [false, true] {
                 assert_eq!(
-                    plan_migration(true, target, |_| exists),
+                    plan_migration(true, true, target, |_| exists),
                     Migration {
                         delete_old: true,
                         rewrite: true
@@ -163,7 +186,7 @@ mod tests {
     #[test]
     fn dangling_entry_is_rewritten() {
         // программу переложили: запись ведёт на файл, которого нет, — обновляем путь
-        let moved = plan_migration(false, Some(Path::new("C:\\Old\\Hora.exe")), |_| false);
+        let moved = plan_migration(true, false, Some(Path::new("C:\\Old\\Hora.exe")), |_| false);
         assert_eq!(
             moved,
             Migration {
@@ -172,7 +195,7 @@ mod tests {
             }
         );
         // запись ведёт на существующий файл — не трогаем
-        let fine = plan_migration(false, Some(Path::new("C:\\Hora\\Hora.exe")), |_| true);
+        let fine = plan_migration(true, false, Some(Path::new("C:\\Hora\\Hora.exe")), |_| true);
         assert_eq!(
             fine,
             Migration {
@@ -185,7 +208,7 @@ mod tests {
     #[test]
     fn disabled_autostart_stays_disabled() {
         // записи нет вовсе: пользователь автозапуск выключил — сами его не включаем
-        let plan = plan_migration(false, None, |_| panic!("проверять нечего — записи нет"));
+        let plan = plan_migration(true, false, None, |_| panic!("проверять нечего — записи нет"));
         assert_eq!(
             plan,
             Migration {
@@ -193,6 +216,37 @@ mod tests {
                 rewrite: false
             }
         );
+    }
+
+    // Переносную копию запустили из другой папки, а запись автозапуска вела в никуда: раньше копия
+    // забирала её себе, и после перезагрузки вместо установленной Hora стартовала она.
+    #[test]
+    fn portable_copy_never_takes_over_autostart() {
+        let nothing = Migration {
+            delete_old: false,
+            rewrite: false,
+        };
+        for old_entry in [false, true] {
+            for target in [None, Some(Path::new("C:\\Gone\\Hora.exe"))] {
+                for exists in [false, true] {
+                    assert_eq!(plan_migration(false, old_entry, target, |_| exists), nothing);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switch_shows_only_this_copys_autostart() {
+        let me = Path::new("C:\\Users\\u\\AppData\\Local\\Programs\\Hora\\Hora.exe");
+        assert!(points_to(Some(me), Some(me)));
+        // регистр букв в пути Windows не различает
+        let upper = Path::new("C:\\USERS\\U\\APPDATA\\LOCAL\\PROGRAMS\\HORA\\Hora.exe");
+        assert!(points_to(Some(upper), Some(me)));
+        // запись ведёт к другой копии — для этой автозапуск выключен
+        assert!(!points_to(Some(Path::new("D:\\Portable\\Hora.exe")), Some(me)));
+        // записи нет или свой путь неизвестен — выключен
+        assert!(!points_to(None, Some(me)));
+        assert!(!points_to(Some(me), None));
     }
 
     #[test]
