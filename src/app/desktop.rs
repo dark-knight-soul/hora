@@ -1,15 +1,14 @@
 // Слежка за рабочим столом: Explorer иногда кладёт свой слой обоев поверх наших часов —
 // Windows сообщает об этом сама (без опроса), и часы сразу возвращаются на место.
 use crate::app::with_app;
-use crate::msg::{set_timer, T_ZFIX};
+use crate::msg::{main_window, set_timer, T_ZFIX};
 use std::sync::atomic::Ordering::Relaxed;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-// окно рабочего стола и наше главное окно — для обработчика системных событий
-pub(crate) static HOST_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-pub(crate) static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+// окно рабочего стола — для обработчика системных событий
+static HOST_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// Windows сообщает: у какого-то окна Explorer поменялся порядок дочерних окон.
 /// Если это рабочий стол — сразу проверяем, не закрыл ли слой обоев наши часы.
@@ -21,7 +20,7 @@ unsafe extern "system" fn on_reorder(_hook: HWINEVENTHOOK, _event: u32, hwnd: HW
     }
     if with_app(|a| a.clock.fix_z()).is_none() {
         // программа занята — проверим через мгновение
-        set_timer(MAIN_HWND.load(Relaxed) as HWND, T_ZFIX, 50);
+        set_timer(main_window(), T_ZFIX, 50);
     }
 }
 

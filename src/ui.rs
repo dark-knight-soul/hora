@@ -552,6 +552,7 @@ pub fn open() {
         let s = dpi as f32 / 96.0;
         UI.with(|u| *u.borrow_mut() = Some(State::new(hwnd, s, gp)));
         UI_HWND.with(|c| c.set(hwnd));
+        crate::clock::set_settings_window_open(true);
         create_edit(hwnd);
         resize_for_dpi(hwnd, dpi);
         let maximized = restore_placement(hwnd, dpi);

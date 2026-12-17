@@ -3,9 +3,10 @@
 // Здесь же — слежение за мониторами, которые в момент смены обоев были закрыты окнами.
 use super::{spawn_worker, App};
 use crate::msg::{kill_timer, post, set_timer, T_BG, T_TRIM, T_UNCOVER, WM_BG_DONE};
+use crate::msg::{tell_ui, UiNews};
 use crate::util::log;
 use crate::wallpaper::tick_ms;
-use crate::{bg, clock, live, ui, wallpaper};
+use crate::{bg, clock, live, wallpaper};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 
 /// Сборка фона — секунды. Не ответила за это время — считаем зависшей и разрешаем новую.
@@ -97,7 +98,7 @@ impl App {
                 clock::Anim::from_cfg(self.cfg.anim).map(|k| (k, self.cfg.anim_ms))
             };
             self.clock.bg_updated(mask, anim);
-            ui::bg_changed();
+            tell_ui(UiNews::BgChanged);
         }
         self.tick_clock();
         if self.bg.again {

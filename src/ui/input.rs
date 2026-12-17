@@ -6,10 +6,10 @@ use super::city::{pick_city, start_search};
 use super::keys::{focus_by_mouse, hide_ring};
 use super::theme::apply_titlebar;
 use super::{State, CITY_PICK, CITY_SEARCH, NAV, PAGES, SLIDER_PLATE, UI};
-use crate::app::{autostart_enabled, with_app};
-use crate::menu::{After, Command};
+use crate::app::with_app;
+use crate::autostart::autostart_enabled;
+use crate::menu::Command;
 use crate::util::wide;
-use crate::winproc;
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
@@ -395,19 +395,9 @@ unsafe fn click_command(hwnd: HWND, cmd: Command) {
             }
         });
     }
-    // None — состояние программы занято. Раньше нажатие на этом пропадало; теперь команда запомнена:
-    // главное окно выполнит её через мгновение и само обновит это окно (ui::command_done).
-    let Some(after) = winproc::run_command(cmd) else { return };
-    match after {
-        After::Nothing | After::Settings => {}
-        // не открылось — winproc скажет об этом уведомлением: иначе кнопка будто «не нажалась»
-        After::Open(p) => winproc::open_or_tell(hwnd, p.as_os_str()),
-        After::Quit => {
-            winproc::quit();
-            return;
-        }
-    }
-    after_command(hwnd, cmd);
+    // Команду выполняет главное окно (тем же путём, что и пункт меню в трее) и само обновит это
+    // окно (ui::command_done). Состояние занято — команда подождёт в очереди, а не пропадёт.
+    crate::msg::post(crate::msg::main_window(), crate::msg::WM_UI_COMMAND, cmd.id(), 0);
 }
 
 #[cfg(test)]

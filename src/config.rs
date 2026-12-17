@@ -125,7 +125,7 @@ impl Default for Config {
             seconds: false,
             pixel_glow: true,
             blink_colon: false,
-            lang: if crate::i18n::system_ru() { Lang::Ru } else { Lang::En },
+            lang: if crate::util::system_ru() { Lang::Ru } else { Lang::En },
             time_format: TimeFormat::Auto,
             shadow: true,
             backdrop: Backdrop::Off,

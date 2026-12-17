@@ -2,8 +2,9 @@
 use super::{spawn_worker, App, CRASH_BALLOON};
 use crate::i18n::tr;
 use crate::msg::{post_parcel, set_timer, T_TRIM, WM_UPDATE_CHECKED, WM_UPDATE_READY};
+use crate::msg::{tell_ui, UiNews};
 use crate::util::log;
-use crate::{i18n, ui, update};
+use crate::{i18n, update};
 use std::path::PathBuf;
 
 /// Обновления: что сейчас происходит и о чём уже сообщали.
@@ -152,7 +153,7 @@ impl App {
             self.updates.state = check_not_started(manual);
             log("обновления: не удалось запустить поток проверки");
         }
-        ui::refresh();
+        tell_ui(UiNews::Refresh);
     }
 
     pub(crate) fn update_checked(&mut self, manual: bool, r: CheckResult) {
@@ -171,7 +172,7 @@ impl App {
             self.updates.notified = version;
         }
         self.updates.state = done.state;
-        ui::refresh();
+        tell_ui(UiNews::Refresh);
         // проверка тянула из сети и разбирала ответ GitHub — вернём системе память, когда всё уляжется
         set_timer(self.hwnd, T_TRIM, 2000);
     }
@@ -191,7 +192,7 @@ impl App {
         if !spawned {
             self.updates.state = UpdState::Failed(tr("неизвестная ошибка").into());
         }
-        ui::refresh();
+        tell_ui(UiNews::Refresh);
     }
 
     /// Обновление скачано и проверено: запускаем замену и закрываемся (новая версия запустится сама).
@@ -205,7 +206,7 @@ impl App {
             Err(e) => {
                 log(&format!("обновления: не удалось обновить: {e}"));
                 self.updates.state = UpdState::Failed(e);
-                ui::refresh();
+                tell_ui(UiNews::Refresh);
                 false
             }
         }

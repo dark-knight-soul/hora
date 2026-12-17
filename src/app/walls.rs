@@ -5,10 +5,11 @@ use super::{favorites_dir, local_hour, spawn_worker, App};
 use crate::config::{self, Config, LiveMode, Source, WallMode};
 use crate::i18n::tr;
 use crate::msg::{kill_timer, post_parcel, set_timer};
+use crate::msg::{tell_ui, UiNews};
 use crate::msg::{T_AFTER_WP, T_RECHANGE, T_TRIM, T_WALL, T_WALL_WATCH, WM_MON_WALLS, WM_WP_DONE};
 use crate::util::log;
 use crate::wallpaper::{tick_ms, BusySince, MonitorWall, CHANGE_STALE_MS};
-use crate::{clock, i18n, ui, util, wallpaper};
+use crate::{clock, i18n, util, wallpaper};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::{POINT, RECT};
@@ -439,7 +440,7 @@ impl App {
     fn say_picking(&mut self, note: &str) {
         log(note);
         self.status.say(tr("подбираю обои…").into());
-        ui::refresh();
+        tell_ui(UiNews::Refresh);
     }
 
     /// T_WALL_WATCH: подбор обоев идёт слишком долго. Если срок давности вышел — списываем его как

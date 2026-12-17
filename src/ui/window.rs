@@ -402,6 +402,7 @@ unsafe fn on_destroy(hwnd: HWND) -> LRESULT {
         }
     });
     UI_HWND.with(|c| c.set(std::ptr::null_mut()));
+    crate::clock::set_settings_window_open(false);
     // память вернём системе чуть позже, когда окно полностью уйдёт
     match with_app(|a| a.hwnd()) {
         Some(main) => {

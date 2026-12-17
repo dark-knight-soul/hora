@@ -1,4 +1,5 @@
 // Автозапуск вместе с Windows: запись в реестре текущего пользователя (раздел Run).
+// Здесь всё, что читает и пишет эту запись, — и для работающей программы, и для установщика.
 use crate::util::{log, wide};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
@@ -90,7 +91,7 @@ pub(crate) fn autostart_enabled() -> bool {
 
 /// Ведёт ли запись автозапуска (`target`, None — записи нет) к этой программе (`me`).
 fn points_to(target: Option<&Path>, me: Option<&Path>) -> bool {
-    matches!((target, me), (Some(t), Some(m)) if crate::setup::same_path(t, m))
+    matches!((target, me), (Some(t), Some(m)) if crate::util::same_path(t, m))
 }
 
 /// Программа раньше называлась WallClock: запись автозапуска под старым именем переносим
@@ -112,7 +113,60 @@ pub(crate) fn migrate_autostart(installed: bool) {
 /// Куда указывает запись автозапуска (путь к exe без кавычек). Разбор значения — общий с
 /// установщиком (setup.rs), чтобы запись читалась одинаково при запуске и при удалении.
 pub(crate) fn autostart_target() -> Option<PathBuf> {
-    crate::setup::run_target(APP_NAME)
+    run_target(APP_NAME)
+}
+
+/// Куда ведёт запись автозапуска (путь к exe без кавычек).
+pub(crate) fn run_target(name: &str) -> Option<PathBuf> {
+    let (key, name) = (wide(RUN_KEY), wide(name));
+    let (flags, none) = (RRF_RT_REG_SZ, std::ptr::null_mut());
+    // SAFETY: key и name — наши строки с нулём на конце. Первый вызов только спрашивает размер
+    // значения в байтах (буфер не задан). Во втором передаём свой буфер не меньше этого размера
+    // (size / 2 + 1 чисел по два байта) и сам размер в size — больше Windows не запишет; если
+    // значение за это время выросло, вернётся ошибка, а не запись за край буфера.
+    unsafe {
+        let mut size: u32 = 0;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            flags,
+            none,
+            std::ptr::null_mut(),
+            &mut size,
+        ) != 0
+            || size == 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; size as usize / 2 + 1];
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            flags,
+            none,
+            buf.as_mut_ptr() as *mut _,
+            &mut size,
+        ) != 0
+        {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(run_value_exe(&String::from_utf16_lossy(&buf[..n])))
+    }
+}
+
+/// Путь к программе из строки автозапуска. В реестре лежит командная строка: путь в кавычках и,
+/// возможно, параметры после них. Без кавычек берём строку целиком: в пути бывают пробелы
+/// («Program Files»), и угадывать, где он кончился, нельзя.
+pub(crate) fn run_value_exe(value: &str) -> PathBuf {
+    let v = value.trim();
+    let exe = match v.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => v.trim_end_matches('"'),
+    };
+    PathBuf::from(exe.trim())
 }
 
 /// Включить или выключить автозапуск. false — Windows не дала изменить запись (причина — в журнале).
@@ -255,5 +309,39 @@ mod tests {
         assert_eq!(RUN_KEY, "Software\\Microsoft\\Windows\\CurrentVersion\\Run");
         assert_eq!(APP_NAME, "Hora");
         assert_eq!(OLD_APP_NAME, "WallClock");
+    }
+    #[test]
+    fn run_value_parsing() {
+        let exe = Path::new(r"C:\Users\me\AppData\Local\Programs\Hora\Hora.exe");
+        let quoted = format!("\"{}\"", exe.display());
+        // так пишет сама программа: путь в кавычках
+        assert_eq!(run_value_exe(&quoted), exe);
+        assert_eq!(run_value_exe(&format!("  {quoted}  ")), exe, "пробелы по краям");
+        // после кавычек — параметры: путь кончается на закрывающей кавычке
+        assert_eq!(run_value_exe(&format!("{quoted} --tray --x \"y z\"")), exe);
+        // без кавычек — строка целиком, пробелы в пути остаются на месте
+        assert_eq!(
+            run_value_exe(r"C:\Program Files\Hora\Hora.exe"),
+            Path::new(r"C:\Program Files\Hora\Hora.exe")
+        );
+        assert_eq!(run_value_exe(r"  C:\Hora\Hora.exe "), Path::new(r"C:\Hora\Hora.exe"));
+        // кривые значения не роняют разбор
+        assert_eq!(
+            run_value_exe(r#"C:\Hora\Hora.exe""#),
+            Path::new(r"C:\Hora\Hora.exe"),
+            "лишняя кавычка в конце"
+        );
+        assert_eq!(
+            run_value_exe(r#""C:\Hora\Hora.exe"#),
+            Path::new(r"C:\Hora\Hora.exe"),
+            "кавычку не закрыли"
+        );
+        assert_eq!(
+            run_value_exe(r#"" C:\Hora\Hora.exe ""#),
+            Path::new(r"C:\Hora\Hora.exe"),
+            "пробелы внутри кавычек"
+        );
+        assert_eq!(run_value_exe(""), Path::new(""));
+        assert_eq!(run_value_exe("\"\""), Path::new(""));
     }
 }

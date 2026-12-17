@@ -1,8 +1,9 @@
 // Избранное и чёрный список («больше не показывать»), а ещё «сохранить в мою папку».
 use super::walls::MonWall;
 use super::App;
+use crate::msg::{tell_ui, UiNews};
 use crate::util::log;
-use crate::{ui, util, wallpaper};
+use crate::{util, wallpaper};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn favorites_dir() -> PathBuf {
@@ -203,7 +204,7 @@ pub(crate) fn fav_toggle(a: &mut App, targets: Vec<PathBuf>) {
         }
     }
     a.refresh_lists();
-    ui::refresh();
+    tell_ui(UiNews::Refresh);
 }
 
 /// «Больше не показывать» — выбранные обои; only — сменить обои только на этом мониторе.
@@ -244,7 +245,7 @@ pub(crate) fn ban_wallpapers(a: &mut App, targets: Vec<PathBuf>, only: Option<Ve
     if !a.shows_video() {
         a.start_change_on(only); // сразу другие обои — на этом мониторе или везде (поверх видео их не видно)
     }
-    ui::refresh();
+    tell_ui(UiNews::Refresh);
 }
 
 /// «Больше не показывать» обои монитора i (пункт меню для одного экрана).
@@ -281,7 +282,7 @@ pub(crate) fn unban_last(a: &mut App) {
         }
     }
     a.refresh_lists();
-    ui::refresh();
+    tell_ui(UiNews::Refresh);
 }
 
 #[cfg(test)]

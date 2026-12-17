@@ -11,9 +11,9 @@
 //   updates.rs   — обновления;
 //   settings.rs  — сохранение и применение настроек;
 //   status.rs    — строка состояния;
-//   hotkeys.rs, autostart.rs, tray.rs — горячие клавиши, автозапуск, значок в трее.
-mod autostart;
+//   hotkeys.rs, tray.rs — горячие клавиши, значок в трее (автозапуск — в src/autostart.rs).
 mod backdrop;
+mod desktop;
 mod favorites;
 mod forecast;
 mod hotkeys;
@@ -25,7 +25,6 @@ mod updates;
 mod video;
 mod walls;
 
-pub(crate) use autostart::{autostart_enabled, migrate_autostart, set_autostart, APP_NAME, RUN_KEY};
 pub(crate) use favorites::{ban_on_monitor, ban_wallpapers, blacklist_path, fav_toggle, favorites_dir, unban_last};
 pub(crate) use forecast::WeatherParcel;
 pub(crate) use hotkeys::Hotkey;
@@ -35,8 +34,9 @@ pub(crate) use walls::MonWalls;
 
 use crate::config::Config;
 use crate::msg::{kill_timer, set_timer, T_CLOCK};
+use crate::msg::{tell_ui, UiNews};
 use crate::util::log;
-use crate::{clock, config, ui, util, wallpaper, winproc};
+use crate::{clock, config, util, wallpaper};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
@@ -254,7 +254,7 @@ impl App {
     pub(crate) fn tick_clock(&mut self) {
         self.redraw_clock();
         self.window_minute = Some(local_minute());
-        ui::refresh();
+        tell_ui(UiNews::Refresh);
     }
 
     /// T_CLOCK: очередной тик часов. Окно настроек обновляем, только когда сменилась минута: с секундами
@@ -265,7 +265,7 @@ impl App {
         let now = local_minute();
         if window_needs_refresh(self.window_minute, now) {
             self.window_minute = Some(now);
-            ui::refresh();
+            tell_ui(UiNews::Refresh);
         }
     }
 
@@ -277,7 +277,7 @@ impl App {
         let cfg = self.clock_cfg();
         self.clock.render(&cfg, self.weather.now());
         self.sync_live();
-        winproc::watch_desktop(self.clock.host_window());
+        desktop::watch_desktop(self.clock.host_window());
         set_timer(self.hwnd, T_CLOCK, clock::ms_to_next_tick(&self.cfg));
         // Память здесь системе не возвращаем: тик идёт каждую минуту, и каждый раз после сброса
         // те же страницы пришлось бы поднимать с диска заново. Её возвращает таймер T_TRIM —

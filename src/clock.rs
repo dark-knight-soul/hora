@@ -50,6 +50,7 @@ pub use fonts::FontStore;
 pub use monitors::{clock_targets, monitors, primary_monitor, weather_targets, Mon};
 pub use place::{place, place_at};
 pub use plate::{make_layer, split_of, Plate};
+pub(crate) use render::set_settings_window_open;
 pub use render_test::render_test;
 pub use time::ms_to_next_tick;
 pub use window::Clock;

@@ -84,6 +84,80 @@ impl Deferred {
     }
 }
 
+/// Что ждёт повтора по общему таймеру T_RETRY. Раньше у каждого вида был свой таймер повтора
+/// (десять штук) и своя ветка в обработчике таймеров; теперь таймер один, а здесь — отметки,
+/// что именно повторить.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Redo {
+    /// Системные события (Deferred).
+    Events,
+    /// Горячая клавиша (WaitingPress).
+    Hotkey,
+    /// Команды меню (WaitingCommands).
+    Commands,
+    /// Щелчок по значку в трее — открыть меню.
+    Menu,
+    /// Результат смены обоев.
+    Wallpaper,
+    /// Загруженная погода.
+    Weather,
+    /// Готовый фон под часами.
+    Background,
+    /// Новости живых обоев.
+    Live,
+    /// Снимок «какие обои на каком мониторе».
+    MonWalls,
+    /// Результат проверки или скачивания обновления.
+    Updates,
+}
+
+impl Redo {
+    /// Все виды — в том порядке, в каком их повторяем.
+    const ALL: [Redo; 10] = [
+        Redo::Events,
+        Redo::Hotkey,
+        Redo::Commands,
+        Redo::Menu,
+        Redo::Wallpaper,
+        Redo::Weather,
+        Redo::Background,
+        Redo::Live,
+        Redo::MonWalls,
+        Redo::Updates,
+    ];
+
+    fn bit(self) -> u32 {
+        1 << self as u32
+    }
+}
+
+/// Отметки «что ждёт повтора».
+pub(super) struct Redos(AtomicU32);
+
+impl Redos {
+    pub(super) const fn new() -> Self {
+        Redos(AtomicU32::new(0))
+    }
+
+    /// Отметить. true — до этого ничего не ждало: общий таймер надо завести (если что-то уже
+    /// ждало, таймер уже идёт — перезаводить его незачем, иначе ждавшее откладывалось бы снова).
+    pub(super) fn add(&self, r: Redo) -> bool {
+        self.0.fetch_or(r.bit(), SeqCst) == 0
+    }
+
+    /// Снять отметку (это уже сделано другим путём).
+    pub(super) fn forget(&self, r: Redo) {
+        self.0.fetch_and(!r.bit(), SeqCst);
+    }
+
+    /// Забрать все отметки — в постоянном порядке Redo::ALL. Что во время повтора снова окажется
+    /// занятым, отметится заново.
+    pub(super) fn take(&self) -> Vec<Redo> {
+        let bits = self.0.swap(0, SeqCst);
+        Redo::ALL.into_iter().filter(|r| bits & r.bit() != 0).collect()
+    }
+}
+
 /// Уборка при выходе, которую не удалось сделать сразу (состояние было занято в момент закрытия окна).
 pub(super) struct Leftover(AtomicBool);
 
@@ -497,5 +571,30 @@ mod tests {
         w.clear();
         assert!(w.is_empty());
         assert_eq!(w.flush(|_| panic!("очередь очищена")), Flush::Done);
+    }
+
+    #[test]
+    fn redo_kinds_have_their_own_marks() {
+        let mut bits: Vec<u32> = Redo::ALL.iter().map(|r| r.bit()).collect();
+        bits.sort_unstable();
+        bits.dedup();
+        assert_eq!(bits.len(), Redo::ALL.len(), "две отметки слились бы в одну");
+    }
+
+    #[test]
+    fn redo_timer_is_started_once_and_everything_is_taken_in_order() {
+        let r = Redos::new();
+        assert_eq!(r.take(), []);
+        // первая отметка заводит таймер, следующие — нет (он уже идёт)
+        assert!(r.add(Redo::Updates));
+        assert!(!r.add(Redo::Events));
+        assert!(!r.add(Redo::Updates));
+        // забираем всё сразу, по порядку Redo::ALL и без повторов
+        assert_eq!(r.take(), [Redo::Events, Redo::Updates]);
+        assert_eq!(r.take(), []);
+        // после того как всё забрали, новая отметка снова заводит таймер
+        assert!(r.add(Redo::Menu));
+        r.forget(Redo::Menu);
+        assert_eq!(r.take(), []);
     }
 }

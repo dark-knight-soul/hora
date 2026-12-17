@@ -5,7 +5,8 @@ use super::labels::{
     LIVE_EFFECTS, LIVE_MODES, OPACITIES, POSITIONS, SCALES, SOURCES, STYLES, UI_LANGS, UI_THEMES, VIDEO_SOURCES, WALL_MODES,
 };
 use crate::app::App;
-use crate::app::{autostart_enabled, ban_on_monitor, ban_wallpapers, blacklist_path, fav_toggle, favorites_dir, set_autostart, unban_last};
+use crate::app::{ban_on_monitor, ban_wallpapers, blacklist_path, fav_toggle, favorites_dir, unban_last};
+use crate::autostart::{autostart_enabled, set_autostart};
 use crate::config::{LiveMode, Position, Source, TimeFormat};
 use crate::i18n::tr;
 use crate::{crash, util, wallpaper};

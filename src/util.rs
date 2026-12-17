@@ -413,6 +413,20 @@ pub fn is_image(p: &Path) -> bool {
     }
 }
 
+/// Один и тот же путь? Без учёта регистра букв и обратной черты на конце.
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// Windows на русском или на языке, где русский обычно понятнее английского.
+pub(crate) fn system_ru() -> bool {
+    // SAFETY: функция без параметров, только возвращает число — язык интерфейса Windows.
+    let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3FF;
+    // ru, uk, be, kk, uz, ky, tg, hy, az, ka
+    matches!(id, 0x19 | 0x22 | 0x23 | 0x3F | 0x43 | 0x40 | 0x28 | 0x2B | 0x2C | 0x37)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
