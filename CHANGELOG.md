@@ -3,6 +3,8 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
+
+## [1.0.0] — 2026-12-26
 ### Security · Безопасность
 - The downloaded update is verified "under lock" (the file cannot be overwritten, deleted or renamed) and the lock is held until Windows starts it — including the administrator prompt of an "all users" install. Before, another program of the same user could swap the file between the signature check and the launch. · Скачанное обновление проверяется «под замком» и остаётся под ним до запуска, в том числе до запроса прав администратора.
 - The signature is now tied to the version: the file must contain exactly the announced version, and an "all users" install is never replaced by an older one. A genuine but old signed installer is no longer accepted as an update (rollback). · Подпись привязана к номеру версии: старый подписанный установщик за обновление не принимается.
@@ -122,7 +124,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follo
 ### Added
 - First public release: wallpapers from Wallhaven or a folder, 12 clock styles, weather, favorites and blacklist, live wallpapers (effects and video, incl. Wallpaper Engine video), installer and portable version. · Первый публичный выпуск.
 
-[Unreleased]: https://github.com/dark-knight-soul/hora/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/dark-knight-soul/hora/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/dark-knight-soul/hora/compare/v0.8.0...v1.0.0
 [0.8.0]: https://github.com/dark-knight-soul/hora/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/dark-knight-soul/hora/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/dark-knight-soul/hora/compare/v0.5.1...v0.6.0
